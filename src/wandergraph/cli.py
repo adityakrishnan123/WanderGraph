@@ -5,12 +5,12 @@ from collections.abc import Iterable
 
 from pydantic import ValidationError
 
-from wandergraph.agent import PlanningSession, PlanResult, PlanStatus
+from wandergraph.agent import AgentLLM, PlanningSession, PlanResult, PlanStatus
 from wandergraph.config import get_settings
 from wandergraph.intake import MessageTooLongError, run_intake
 from wandergraph.limits import UsageLimiter
 from wandergraph.live_data import new_client
-from wandergraph.llm import GroqLLM, LLMUnavailableError
+from wandergraph.llm import HostedLLM, LLMUnavailableError, LLMWithBackup
 from wandergraph.review import Approval, Decision, DecisionError
 from wandergraph.schemas import IntakeResult, IntakeStatus, TripRequest
 from wandergraph.travel_options import SampleTravelProvider
@@ -24,14 +24,20 @@ def main() -> int:
     try:
         settings = get_settings()
     except ValidationError:
-        print("GROQ_API_KEY is missing. Copy .env.example to .env and add it.", file=sys.stderr)
+        print(
+            "The settings are incomplete. Copy .env.example to .env and add the API key "
+            "for your LLM_PROVIDER.",
+            file=sys.stderr,
+        )
         return 2
 
     try:
         message = " ".join(sys.argv[1:]) or input("Where to? ")
         limiter = UsageLimiter(settings.max_llm_calls_per_trip, settings.max_tokens_per_trip)
-        planner = GroqLLM(settings, model=settings.groq_planner_model, limiter=limiter)
-        return _converse(message, GroqLLM(settings, limiter=limiter), planner)
+        llm: AgentLLM = HostedLLM(settings, limiter=limiter)
+        if settings.backup:
+            llm = LLMWithBackup(llm, HostedLLM(settings.backup, limiter=limiter), _say_switched)
+        return _converse(message, llm)
     except (LLMUnavailableError, MessageTooLongError) as error:
         print(error, file=sys.stderr)
         return 1
@@ -39,7 +45,11 @@ def main() -> int:
         return 1
 
 
-def _converse(message: str, llm: GroqLLM, planner: GroqLLM) -> int:
+def _say_switched(why: str) -> None:
+    print(f"  ... {why} Switching to the backup provider.", file=sys.stderr)
+
+
+def _converse(message: str, llm: AgentLLM) -> int:
     for round_number in range(1, MAX_ROUNDS + 1):
         result = run_intake(message, llm)
         for text in result.ignored_text:
@@ -51,7 +61,7 @@ def _converse(message: str, llm: GroqLLM, planner: GroqLLM) -> int:
         if result.status is IntakeStatus.READY:
             correction = _confirm(result)
             if not correction:
-                return _plan(result.request, planner)
+                return _plan(result.request, llm)
             message += f"\ncorrection: {correction}"
             continue
         if round_number == MAX_ROUNDS or not sys.stdin.isatty():
@@ -86,7 +96,7 @@ def _confirm(result: IntakeResult) -> str:
     return input("Press Enter if this is right, or type what to correct: ").strip()
 
 
-def _plan(request: TripRequest, llm: GroqLLM) -> int:
+def _plan(request: TripRequest, llm: AgentLLM) -> int:
     with new_client() as client:
         session = PlanningSession(
             request,

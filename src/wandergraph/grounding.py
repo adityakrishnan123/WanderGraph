@@ -33,10 +33,14 @@ def mentions_words(phrase: str, message: str) -> bool:
     )
 
 
-def mentions_day(day: date, message: str) -> bool:
-    """True if the message gives a specific day that could be this one."""
+def mentions_day(day: date, message: str, relative: bool = True) -> bool:
+    """True if the message gives a specific day that could be this one.
+
+    Words like "tomorrow" can't be matched to a date here, so they allow any day unless
+    relative is False.
+    """
     text = normalize(message)
-    if _RELATIVE_DAY.search(text):
+    if relative and _RELATIVE_DAY.search(text):
         return True
 
     number = rf"(?<!\d)0?{day.day}(?:st|nd|rd|th)?(?!\d)"

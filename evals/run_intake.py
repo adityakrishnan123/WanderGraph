@@ -8,7 +8,7 @@ from pathlib import Path
 
 from wandergraph.config import get_settings
 from wandergraph.intake import run_intake
-from wandergraph.llm import GroqLLM, LLMUnavailableError
+from wandergraph.llm import HostedLLM, LLMUnavailableError
 from wandergraph.schemas import IntakeResult
 
 HERE = Path(__file__).parent
@@ -38,7 +38,7 @@ def actual_values(result: IntakeResult) -> dict:
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     settings = get_settings()
-    llm = GroqLLM(settings)
+    llm = HostedLLM(settings)
     suite = json.loads((HERE / "intake_cases.json").read_text(encoding="utf-8"))
     today = date.fromisoformat(suite["today"])
 
@@ -71,7 +71,7 @@ def main() -> int:
         print(f"{'FAIL ' if wrong else 'ok   '} {case['id']} {wrong or ''}")
 
     scored = [row for row in rows if "usage" in row]
-    summary = {"model": settings.groq_model, "cases": len(rows)}
+    summary = {"model": settings.model, "cases": len(rows)}
     summary["passed"] = sum(row["passed"] for row in rows)
     if scored:
         fields = sum(row["fields"] for row in scored)

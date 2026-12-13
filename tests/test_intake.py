@@ -220,3 +220,13 @@ def test_dates_without_a_year_mean_the_next_one():
     )
     assert result.request.start_date == date(2027, 4, 10)
     assert result.request.duration_days == 5
+
+
+def test_a_stated_length_beats_an_invented_return_date():
+    """The live model turned "tomorrow for 3 days" into a return 3 days later, so 4 days."""
+    result = check_draft(
+        draft(start_date=date(2026, 12, 14), end_date=date(2026, 12, 17), duration_days=3),
+        "Leaving Delhi tomorrow for 3 days in Tokyo, ₹1.5 lakh",
+        TODAY,
+    )
+    assert result.request.duration_days == 3

@@ -148,10 +148,12 @@ def check_draft(draft: TripDraft, message: str, today: date) -> IntakeResult:
 
 def _drop_invented_dates(draft: TripDraft, message: str) -> TripDraft:
     start, end, year = draft.start_date, draft.end_date, draft.travel_year
+    # With "tomorrow for 3 days" the length is certain, and an end date is only the LLM's sum.
+    relative_end = draft.duration_days is None
     return draft.model_copy(
         update={
             "start_date": start if start and mentions_day(start, message) else None,
-            "end_date": end if end and mentions_day(end, message) else None,
+            "end_date": end if end and mentions_day(end, message, relative_end) else None,
             "travel_year": year if year and mentions_year(year, message) else None,
         }
     )

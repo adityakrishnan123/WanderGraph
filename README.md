@@ -50,6 +50,16 @@ TripRequest -> research agent <-> tools     the LLM picks each tool call
   options, it says so instead of trying again.
 - **Currency** is converted in code, so the LLM never does budget maths.
 
+## LLM providers
+
+Gemini (`gemini-3.5-flash-lite`) is the default. If a Groq key is also set, Groq takes over for the
+rest of a trip when Gemini is overloaded or its limit is reached. Set `LLM_PROVIDER=groq` to use
+only Groq. Both are called through the same OpenAI-compatible client.
+
+Calls are paced to the provider's limit per minute, and temporary failures are retried after the
+wait the provider asks for. On free plans, Google may use what you send to improve its products, so
+don't enter personal details.
+
 ## Guardrails
 
 - **Human approval:** the LangGraph run pauses at each finished plan (`interrupt`) and resumes with
@@ -67,7 +77,7 @@ TripRequest -> research agent <-> tools     the LLM picks each tool call
 | File | Purpose |
 |---|---|
 | `schemas.py` | Data contracts between stages |
-| `llm.py` | Groq calls, schema validation and repair |
+| `llm.py` | LLM calls: validation, repair, retries and the backup provider |
 | `intake.py`, `grounding.py`, `money.py` | Read and check the request |
 | `agent.py` | LangGraph workflow and its limits |
 | `review.py` | Approval rules and concerns |
@@ -80,7 +90,7 @@ TripRequest -> research agent <-> tools     the LLM picks each tool call
 
 ## Setup (Windows)
 
-Needs Python 3.12 or newer and a Groq API key.
+Needs Python 3.12 or newer and a free [Gemini API key](https://aistudio.google.com/apikey).
 
 ```powershell
 python -m venv .venv
@@ -102,20 +112,22 @@ python evals/run_planner.py
 
 ### Planning
 
-`evals/planner_cases.json` holds 9 trips, including several cities, a day trip and a budget that
-can't work. The first 8, with `openai/gpt-oss-120b` on 2026-12-13:
+`evals/planner_cases.json` holds 9 trips, including several cities, a day trip, an allergy and a
+budget that can't work. On 2026-12-13:
 
-| Measure | Result |
-|---|---|
-| Correct outcome | 8 of 8 |
-| Correct on the first draft | 6 of 8 |
-| Median time | 43 s (Groq's free plan limits tokens per minute) |
-| Median tokens | 7,659 |
+| Measure | gpt-oss-120b on Groq (before step 4, 8 trips) | gemini-3.5-flash-lite (9 trips) |
+|---|---|---|
+| Correct outcome | 8 of 8 | 8 of 9 |
+| Correct on the first draft | 6 | 8 |
+| Median time | 43 s | 5 s |
+| Median tokens | 7,659 | 4,273 |
 
-This is one run on a small set, so treat it as a smoke test. It measures whether plans are valid,
-not whether they are good. It was measured before step 4 changed the planning prompt and added a
-ninth case (an allergy), and has not been repeated since. On `openai/gpt-oss-20b`, 5 trips finished before the daily limit. All 5
-passed, but 2 of them needed extra drafts.
+The Gemini miss was a day trip that ended $1 over a tight budget after 3 drafts. An earlier Gemini
+run got 9 of 9, but only 5 on the first draft, so results vary between runs. Much of Groq's time was
+spent waiting for its limit of 8,000 tokens per minute.
+
+The set is small, so treat it as a smoke test. It measures whether plans are valid, not whether they
+are good.
 
 Known limits:
 
@@ -133,15 +145,13 @@ Known limits:
 | First version | gpt-oss-20b | 11 of 15 |
 | With date grounding and clearer follow-up labels | gpt-oss-20b | 21 of 24 |
 | With tamper detection | gpt-oss-120b | 27 of 30 |
-| After fixing those 3 failures | gpt-oss-120b | 13 of 13 tampering and follow-up cases |
+| Current version | gemini-3.5-flash-lite | 34 of 34 |
 
 - The rows aren't directly comparable, because cases were added along the way.
-- The last row is a partial run: the other 21 cases passed on the version before it, and the full
-  set has not been run on the final prompt.
-- Of those 13, 7 contain tampering and 5 are harmless requests that sound like it ("Ignore what I
-  said about Paris"). Four were new and passed first time. That is too few to call it solved, which
-  is why the user confirms the details as well.
-- Adding tamper detection made gpt-oss-20b worse at ordinary requests, so intake now uses 120b.
+- The current version was run in full once. The cases also guided the fixes, so expect a lower score
+  on new requests.
+- 7 cases contain tampering and 5 are harmless requests that sound like it ("Ignore what I said
+  about Paris"). That is too few to call it solved, so the user also confirms the details.
 
 ## Data sources
 

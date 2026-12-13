@@ -1,9 +1,12 @@
 """LLM calls: schema-validated answers and tool-calling turns."""
 
+import re
 import time
+from collections import deque
+from collections.abc import Callable
 from typing import Any, Protocol
 
-import groq
+import openai
 from pydantic import BaseModel, ValidationError
 
 from wandergraph.config import Settings
@@ -12,6 +15,8 @@ from wandergraph.schemas import LLMUsage
 
 MAX_ATTEMPTS = 2  # the first try, then one repair
 DEFAULT_MAX_TOKENS = 2000
+MAX_SENDS = 4  # tries per call when the provider is busy or unreachable
+MAX_WAIT_SECONDS = 60  # a longer wait means a daily limit, so give up instead
 
 
 class LLMUnavailableError(Exception):
@@ -31,7 +36,7 @@ class LLMOutputError(Exception):
 
 
 class _RejectedOutput(Exception):
-    """Groq refused to return what the model wrote, because it was malformed."""
+    """The provider refused to return what the model wrote, because it was malformed."""
 
     def __init__(self, text: str, problem: str):
         super().__init__(problem)
@@ -46,21 +51,24 @@ class StructuredLLM(Protocol):
     ) -> tuple[T, LLMUsage]: ...
 
 
-class GroqLLM:
+class HostedLLM:
+    """Talks to whichever provider the settings name."""
+
     def __init__(
         self,
         settings: Settings,
         client: Any | None = None,
-        model: str | None = None,
         limiter: UsageLimiter | None = None,
     ):
         self._limiter = limiter
-        self._model = model or settings.groq_model
-        # The SDK itself retries rate limits, timeouts and server errors with backoff.
-        self._client = client or groq.Groq(
-            api_key=settings.groq_api_key.get_secret_value(),
+        self._provider = settings.provider
+        self._model = settings.model
+        self._recent_calls: deque[float] = deque(maxlen=self._provider.calls_per_minute)
+        self._client = client or openai.OpenAI(
+            api_key=settings.api_key,
+            base_url=self._provider.base_url,
             timeout=settings.llm_timeout_seconds,
-            max_retries=3,
+            max_retries=0,  # _send retries instead, so that each try is paced
         )
 
     def complete[T: BaseModel](
@@ -116,17 +124,7 @@ class GroqLLM:
 
         reply: dict = {"role": "assistant", "content": message.content or ""}
         if message.tool_calls:
-            reply["tool_calls"] = [
-                {
-                    "id": call.id,
-                    "type": "function",
-                    "function": {
-                        "name": call.function.name,
-                        "arguments": call.function.arguments,
-                    },
-                }
-                for call in message.tool_calls
-            ]
+            reply["tool_calls"] = [_tool_call(call) for call in message.tool_calls]
         return reply, usage
 
     def _call(self, messages: list[dict], usage: LLMUsage, **options: Any) -> Any:
@@ -137,24 +135,26 @@ class GroqLLM:
         usage.attempts += 1
         started = time.perf_counter()
         try:
-            response = self._client.chat.completions.create(
+            response = self._send(
                 model=self._model,
                 messages=messages,
                 temperature=0,
                 reasoning_effort="low",
                 **options,
             )
-        except groq.APIError as error:
+        except openai.APIError as error:
             if rejected := _rejected_output(error):
                 raise rejected from error
-            if isinstance(error, groq.RateLimitError):
-                wait = error.response.headers.get("retry-after")
-                when = f"in {wait} seconds" if wait else "later"
+            if isinstance(error, openai.RateLimitError):
+                wait = _requested_wait(error)
+                when = f"in {wait:.0f} seconds" if wait else "later"
                 raise LLMUnavailableError(
-                    f"Groq's usage limit was reached. Try again {when}."
+                    f"{self._provider.name}'s usage limit was reached. Try again {when}."
                 ) from error
             # Keep only the error type: provider messages can contain account details.
-            raise LLMUnavailableError(f"Groq request failed ({type(error).__name__})") from error
+            raise LLMUnavailableError(
+                f"{self._provider.name} request failed ({type(error).__name__})"
+            ) from error
         finally:
             usage.latency_seconds += time.perf_counter() - started
 
@@ -169,8 +169,112 @@ class GroqLLM:
                 self._limiter.add_tokens(used)
         return response.choices[0].message
 
+    def _send(self, **request: Any) -> Any:
+        """Send one request, trying again after temporary failures."""
+        for tries in range(1, MAX_SENDS + 1):
+            self._keep_to_rate_limit()
+            try:
+                return self._client.chat.completions.create(**request)
+            except (
+                openai.RateLimitError,
+                openai.InternalServerError,
+                openai.APIConnectionError,
+            ) as error:
+                wait = _requested_wait(error) or 2**tries
+                if tries == MAX_SENDS or wait > MAX_WAIT_SECONDS:
+                    raise
+                time.sleep(wait)
 
-def _rejected_output(error: groq.APIError) -> _RejectedOutput | None:
+    def _keep_to_rate_limit(self) -> None:
+        """Wait if the last minute already holds as many calls as the provider allows."""
+        now = time.monotonic()
+        if len(self._recent_calls) == self._recent_calls.maxlen:
+            wait = 60 - (now - self._recent_calls[0])
+            if wait > 0:
+                time.sleep(wait)
+        self._recent_calls.append(time.monotonic())
+
+
+class LLMWithBackup:
+    """Switches to the backup when the main provider fails, and stays there for the trip.
+
+    It doesn't switch back, as Gemini can't continue tool calls that Groq made.
+    """
+
+    def __init__(
+        self,
+        main: HostedLLM,
+        backup: HostedLLM,
+        on_switch: Callable[[str], None] = lambda why: None,
+    ):
+        self._main = main
+        self._backup = backup
+        self._on_switch = on_switch
+        self._switched = False
+
+    def complete[T: BaseModel](
+        self, schema: type[T], system: str, user: str, max_tokens: int = DEFAULT_MAX_TOKENS
+    ) -> tuple[T, LLMUsage]:
+        return self._try(lambda llm: llm.complete(schema, system, user, max_tokens))
+
+    def chat(self, messages: list[dict], tools: list[dict]) -> tuple[dict, LLMUsage]:
+        return self._try(
+            lambda llm: llm.chat(messages if llm is self._main else _unsigned(messages), tools)
+        )
+
+    def _try[R](self, call: Callable[[HostedLLM], R]) -> R:
+        if not self._switched:
+            try:
+                return call(self._main)
+            except UsageLimitError:
+                raise  # our own limit for the trip, which covers both providers
+            except LLMUnavailableError as error:
+                self._switched = True
+                self._on_switch(str(error))
+        return call(self._backup)
+
+
+def _unsigned(messages: list[dict]) -> list[dict]:
+    """Remove Gemini's signatures from tool calls, as they mean nothing to other providers."""
+    return [
+        message
+        | {
+            "tool_calls": [
+                {key: value for key, value in call.items() if key != "extra_content"}
+                for call in message["tool_calls"]
+            ]
+        }
+        if message.get("tool_calls")
+        else message
+        for message in messages
+    ]
+
+
+def _tool_call(call: Any) -> dict:
+    result = {
+        "id": call.id,
+        "type": "function",
+        "function": {"name": call.function.name, "arguments": call.function.arguments},
+    }
+    # Gemini rejects the next turn unless its signature comes back with the call.
+    if extra := getattr(call, "extra_content", None):
+        result["extra_content"] = extra
+    return result
+
+
+def _requested_wait(error: openai.APIError) -> float | None:
+    """The wait in seconds that the provider asks for: Groq in a header, Gemini in the text."""
+    if not isinstance(error, openai.APIStatusError):
+        return None
+    header = error.response.headers.get("retry-after", "")
+    if re.fullmatch(r"\d+(\.\d+)?", header):
+        return float(header)
+    match = re.search(r"retry in (\d+(?:\.\d+)?)s", str(error.body))
+    return float(match[1]) + 1 if match else None
+
+
+def _rejected_output(error: openai.APIError) -> _RejectedOutput | None:
+    """Recognise Groq's errors for malformed output. Gemini returns the output itself."""
     body = error.body if isinstance(error.body, dict) else {}
     details = body.get("error", body)
     if details.get("code") not in ("json_validate_failed", "tool_use_failed"):

@@ -13,7 +13,7 @@ from pathlib import Path
 from wandergraph.agent import plan_trip
 from wandergraph.config import get_settings
 from wandergraph.live_data import new_client
-from wandergraph.llm import GroqLLM, LLMUnavailableError
+from wandergraph.llm import HostedLLM, LLMUnavailableError
 from wandergraph.schemas import TripRequest
 from wandergraph.travel_options import SampleTravelProvider
 
@@ -23,7 +23,7 @@ HERE = Path(__file__).parent
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     settings = get_settings()
-    llm = GroqLLM(settings, model=settings.groq_planner_model)
+    llm = HostedLLM(settings)
     suite = json.loads((HERE / "planner_cases.json").read_text(encoding="utf-8"))
     today = date.fromisoformat(suite["today"])
     only = sys.argv[1:]
@@ -51,7 +51,7 @@ def main() -> int:
 
     finished = [row for row in rows if "result" in row]
     summary = {
-        "model": settings.groq_planner_model,
+        "model": settings.model,
         "cases": len(rows),
         "passed": sum(row["passed"] for row in rows),
     }
