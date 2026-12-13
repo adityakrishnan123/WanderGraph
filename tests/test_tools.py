@@ -1,3 +1,4 @@
+import json
 from datetime import date
 
 import httpx
@@ -63,7 +64,8 @@ def test_origin_matching():
         ("get_weather", '{"city": "Goa", "country_code": "India"}', "country_code"),
         (
             "search_hotels",
-            '{"destination": "Paris", "city": "Paris", "country_code": "FR"}',
+            '{"destination": "Paris", "city": "Paris", "country_code": "FR", '
+            '"check_in": "2027-03-01", "check_out": "2027-03-02"}',
             "must be one of: Goa",
         ),
     ],
@@ -73,14 +75,16 @@ def test_bad_calls_return_errors(toolbox, name, arguments, message):
 
 
 def test_repeated_calls_do_not_add_options(toolbox):
-    call = ("search_hotels", '{"destination": "goa", "city": "Goa", "country_code": "IN"}')
+    arguments = {"destination": "goa", "city": "Goa", "country_code": "IN"}
+    dates = {"check_in": "2027-03-01", "check_out": "2027-03-02"}
+    call = ("search_hotels", json.dumps(arguments | dates))
     assert toolbox.run(*call) == toolbox.run(*call)
     assert list(toolbox.hotels) == ["H1", "H2", "H3"]
 
 
 def test_sample_prices_never_change():
     delhi, goa = find_city("Delhi", "IN"), find_city("Goa", "IN")
-    first, second = (SampleTravelProvider().flights(delhi, goa) for _ in range(2))
+    first, second = (SampleTravelProvider().flights(delhi, goa, TODAY, 1) for _ in range(2))
     assert first == second
 
 

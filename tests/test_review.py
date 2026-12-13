@@ -123,7 +123,7 @@ def test_an_unchanged_plan_is_not_reported_as_revised():
 @pytest.mark.parametrize(
     ("reply", "reason"),
     [
-        (draft(stays=[{"hotel_id": "H1", "nights": 9}]), "Hotel nights"),
+        (draft(stays=[{"hotel_id": "H1", "nights": 9}]), "need 2 nights"),
         (UsageLimitError("AI usage limit"), "AI usage limit"),
     ],
 )

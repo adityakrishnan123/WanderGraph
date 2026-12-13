@@ -1,10 +1,13 @@
 """Look up cities offline, so "Goa" never becomes Genoa.
 
-City data comes from GeoNames (CC BY 4.0) through the geonamescache package.
+City data comes from GeoNames (CC BY 4.0) through the geonamescache package. airports.csv
+lists the airports with scheduled flights, from OurAirports (public domain).
 """
 
+import csv
 from functools import lru_cache
 from math import asin, cos, radians, sin, sqrt
+from pathlib import Path
 
 import geonamescache
 from pydantic import BaseModel
@@ -12,6 +15,17 @@ from pydantic import BaseModel
 from wandergraph.grounding import normalize
 
 NEARBY_KM = 100
+NOTABLE_AIRPORT_KM = 70  # far enough from the city to be worth mentioning
+# The hill station. By population alone, "Manali" would be an industrial suburb of Chennai.
+_MANALI = {
+    "geonameid": 1263967,
+    "name": "Manali",
+    "countrycode": "IN",
+    "latitude": 32.2574,
+    "longitude": 77.17481,
+}
+FAR_AIRPORT_KM = 300
+MAX_AIRPORTS = 5
 
 
 class City(BaseModel):
@@ -34,6 +48,7 @@ def _index() -> dict[tuple[str, str], dict]:
     for city in sorted(cities, key=lambda c: c["population"], reverse=True):
         for name in (city["name"], *city["alternatenames"]):
             index.setdefault((city["countrycode"], normalize(name)), city)
+    index["IN", "manali"] = _MANALI
     return index
 
 
@@ -61,8 +76,66 @@ def is_city_name(name: str) -> bool:
     return normalize(name) in _all_names()
 
 
+def is_in(city: City, destination: str) -> bool | None:
+    """Whether a city is part of the destination the user named. None means it can't be checked.
+
+    Regions and small towns, such as Bali or Zermatt, aren't in the city data.
+    """
+    if normalize(destination) == normalize(country_name(city.country_code)):
+        return True
+    named = find_city(destination, city.country_code)
+    return is_nearby(named, city) if named else None
+
+
+def country_name(country_code: str) -> str:
+    countries = geonamescache.GeonamesCache().get_countries()
+    return countries.get(country_code, {}).get("name", country_code)
+
+
+@lru_cache
+def _airports() -> dict[str, tuple[str, int, float, float]]:
+    """Map each airport code to its country, size (3 is large) and position."""
+    with (Path(__file__).parent / "airports.csv").open(encoding="utf-8") as file:
+        return {
+            row["iata"]: (
+                row["country"],
+                int(row["size"]),
+                float(row["latitude"]),
+                float(row["longitude"]),
+            )
+            for row in csv.DictReader(file)
+        }
+
+
+def airports_near(city: City) -> list[str]:
+    """The airports that serve a city, largest first, or the nearest one if none is close.
+
+    They are all in the city's own country, as crossing a border can need another visa.
+    """
+    near = [
+        (distance_to(city, latitude, longitude), size, code)
+        for code, (country, size, latitude, longitude) in _airports().items()
+        if country == city.country_code
+    ]
+    close = [airport for airport in near if airport[0] <= NEARBY_KM]
+    if close:
+        close.sort(key=lambda airport: (-airport[1], airport[0]))
+        return [code for _, _, code in close[:MAX_AIRPORTS]]
+    km, _, code = min(near, default=(FAR_AIRPORT_KM + 1, 0, ""))
+    return [code] if km <= FAR_AIRPORT_KM else []
+
+
+def airport_distance_km(code: str, city: City) -> float | None:
+    airport = _airports().get(code)
+    return distance_to(city, airport[2], airport[3]) if airport else None
+
+
 def distance_km(a: City, b: City) -> float:
-    lat1, lon1, lat2, lon2 = map(radians, (a.latitude, a.longitude, b.latitude, b.longitude))
+    return distance_to(a, b.latitude, b.longitude)
+
+
+def distance_to(city: City, latitude: float, longitude: float) -> float:
+    lat1, lon1, lat2, lon2 = map(radians, (city.latitude, city.longitude, latitude, longitude))
     h = sin((lat2 - lat1) / 2) ** 2 + cos(lat1) * cos(lat2) * sin((lon2 - lon1) / 2) ** 2
     return 2 * 6371 * asin(sqrt(h))
 

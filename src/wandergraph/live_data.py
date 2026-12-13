@@ -39,7 +39,7 @@ def typical_weather(city: City, month: int, today: date, client: httpx.Client) -
     Forecasts only reach about two weeks ahead, and most trips are planned earlier than that.
     """
     year = today.year if month < today.month - 1 else today.year - 1
-    data = _get_json(
+    data = get_json(
         client,
         WEATHER_URL,
         {
@@ -70,19 +70,19 @@ def typical_weather(city: City, month: int, today: date, client: httpx.Client) -
 def units_per_usd(currency: str, client: httpx.Client) -> Decimal:
     if currency == "USD":
         return Decimal(1)
-    data = _get_json(client, RATES_URL, {})
+    data = get_json(client, RATES_URL, {})
     try:
         return Decimal(str(data["rates"][currency]))
     except (KeyError, TypeError) as error:
         raise DataUnavailableError(f"No exchange rate for {currency}.") from error
 
 
-def _get_json(client: httpx.Client, url: str, params: dict) -> dict:
+def get_json(client: httpx.Client, url: str, params: dict, timeout: float = 15) -> dict:
     """GET with retries for temporary problems only. A bad request won't fix itself."""
     host = httpx.URL(url).host
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            response = client.get(url, params=params)
+            response = client.get(url, params=params, timeout=timeout)
             if response.status_code != 429 and response.status_code < 500:
                 response.raise_for_status()
                 return response.json()

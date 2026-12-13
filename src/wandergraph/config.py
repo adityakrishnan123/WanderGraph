@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     llm_provider: Literal["gemini", "groq"] = "gemini"
     gemini_api_key: SecretStr | None = None  # SecretStr keeps keys out of logs and reprs
     groq_api_key: SecretStr | None = None
+    serpapi_api_key: SecretStr | None = None  # without it, flights and hotels are sample data
     llm_model: str = ""  # empty means the provider's default
     llm_timeout_seconds: float = 60.0
     max_llm_calls_per_trip: int = 30

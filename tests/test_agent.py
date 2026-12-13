@@ -17,13 +17,19 @@ from wandergraph.travel_options import SampleTravelProvider
 
 TODAY = date(2026, 12, 13)
 
-OUT = ("search_flights", "Mumbai IN Denpasar ID")
-BACK = ("search_flights", "Denpasar ID Mumbai IN")
-HOTELS = ("search_hotels", "Bali Denpasar ID")
+OUT = ("search_flights", "Mumbai IN Denpasar ID 2027-06-01")
+BACK = ("search_flights", "Denpasar ID Mumbai IN 2027-06-03")
+HOTELS = ("search_hotels", "Bali Denpasar ID 2027-06-01 2027-06-03")
 WEATHER = ("get_weather", "Denpasar ID")
 FIELDS = {
-    "search_flights": ["from_city", "from_country_code", "to_city", "to_country_code"],
-    "search_hotels": ["destination", "city", "country_code"],
+    "search_flights": [
+        "from_city",
+        "from_country_code",
+        "to_city",
+        "to_country_code",
+        "travel_date",
+    ],
+    "search_hotels": ["destination", "city", "country_code", "check_in", "check_out"],
     "get_weather": ["city", "country_code"],
 }
 
@@ -138,7 +144,7 @@ def test_plans_a_trip():
     assert result.usage.attempts == 3
     assert llm.briefs[0]["weather"][0]["rainy_days"] == 1
     text = format_result(result)
-    assert "DAY 3: Denpasar" in text
+    assert "DAY 3 (Thu 03 Jun): Denpasar" in text
     assert "sample data" in text
 
 
@@ -165,7 +171,9 @@ def test_incomplete_research_is_sent_back():
 
 
 def test_tool_errors_are_returned_to_the_agent():
-    llm = ScriptedLLM([[("search_hotels", "Bali Bali ID")], *RESEARCHED], [draft()])
+    llm = ScriptedLLM(
+        [[("search_hotels", "Bali Bali ID 2027-06-01 2027-06-03")], *RESEARCHED], [draft()]
+    )
     assert run(llm).status is PlanStatus.PLANNED
     assert "use its main city" in llm.chats[1][-1]["content"]
 
@@ -183,7 +191,10 @@ def test_invalid_plan_is_sent_back_with_the_reason():
     bad = draft(stays=[{"hotel_id": "H1", "nights": 5}])
     llm = ScriptedLLM(RESEARCHED, [bad, draft()])
     assert run(llm).status is PlanStatus.PLANNED
-    assert llm.briefs[1]["problems_to_fix"] == ["Hotel nights must add up to 2."]
+    assert llm.briefs[1]["problems_to_fix"] == [
+        "After F1 you are in Denpasar, ID from 2027-06-01 to 2027-06-03, "
+        "so hotels there need 2 nights."
+    ]
 
 
 def test_invalid_plans_are_never_returned():
@@ -231,7 +242,8 @@ def test_unavailable_services_do_not_stop_planning():
 
 def test_day_trip_needs_no_hotel():
     trip = request(duration_days=1)
-    llm = ScriptedLLM([[OUT, BACK], []], [draft(stays=[], days=draft().days[:1])])
+    back = ("search_flights", "Denpasar ID Mumbai IN 2027-06-01")
+    llm = ScriptedLLM([[OUT, back], []], [draft(stays=[], days=draft().days[:1])])
     assert run(llm, trip).status is PlanStatus.PLANNED
 
 

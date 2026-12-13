@@ -4,8 +4,8 @@ An AI trip planner whose output is checked by code: real routes, budgets that ad
 plan shown as valid unless it passes every rule.
 
 **Status:** it turns a message into a checked day-by-day plan with costs, which a person approves,
-changes or cancels. Flight and hotel prices
-are **sample data**, not real offers, and nothing can be booked.
+changes or cancels. With a SerpApi key, flights and hotels are real results from Google for your
+dates. Without one, they are clearly labelled **sample data**. Nothing can be booked.
 
 ## Roadmap
 
@@ -50,6 +50,27 @@ TripRequest -> research agent <-> tools     the LLM picks each tool call
   options, it says so instead of trying again.
 - **Currency** is converted in code, so the LLM never does budget maths.
 
+## Flights and hotels
+
+| | With `SERPAPI_API_KEY` | Without it |
+|---|---|---|
+| Source | Google Flights and Google Hotels, through [SerpApi](https://serpapi.com) | Sample data |
+| Dates | Asks for the exact day you leave | A month is enough |
+| Cost | About 3 searches for a simple trip (250 free a month) | Free |
+
+- **Nothing is made up:** if a search fails, the trip fails with the reason. It never falls back to
+  sample data.
+- **Times are checked:** no sightseeing before you land or after you leave, and an overnight flight
+  means one hotel night less.
+- **The destination can't be swapped:** a hotel must be in the place you asked for. If code can't
+  tell, as with regions such as Bali, the user has to accept that before approving.
+- **Saving searches:** results are kept for 12 hours in `.wandergraph/cache` in your home folder, and
+  a trip can use at most 12 searches.
+
+Limits: fares are separate one-way tickets, hotel taxes may be extra, children are priced as adults,
+and SerpApi is not an official Google service. Trains and buses are only estimated, and only for
+places within 150 km or without flights.
+
 ## LLM providers
 
 Gemini (`gemini-3.5-flash-lite`) is the default. If a Groq key is also set, Groq takes over for the
@@ -87,6 +108,7 @@ don't enter personal details.
 | `places.py` | Offline city lookup |
 | `live_data.py` | Weather and exchange rates |
 | `travel_options.py` | Flight and hotel interface, with sample data |
+| `google_travel.py` | Real flights and hotels |
 
 ## Setup (Windows)
 
@@ -117,14 +139,14 @@ budget that can't work. On 2026-12-13:
 
 | Measure | gpt-oss-120b on Groq (before step 4, 8 trips) | gemini-3.5-flash-lite (9 trips) |
 |---|---|---|
-| Correct outcome | 8 of 8 | 8 of 9 |
-| Correct on the first draft | 6 | 8 |
-| Median time | 43 s | 5 s |
-| Median tokens | 7,659 | 4,273 |
+| Correct outcome | 8 of 8 | 9 of 9 |
+| Correct on the first draft | 6 | 6 |
+| Median time | 43 s | 7 s |
+| Median tokens | 7,659 | 7,532 |
 
-The Gemini miss was a day trip that ended $1 over a tight budget after 3 drafts. An earlier Gemini
-run got 9 of 9, but only 5 on the first draft, so results vary between runs. Much of Groq's time was
-spent waiting for its limit of 8,000 tokens per minute.
+Two earlier Gemini runs got 9 and 8 of 9, so results vary. The miss was a day trip that ended $1 over
+a tight budget. Much of Groq's time was spent waiting for its limit of 8,000 tokens per minute. These
+runs use sample flights and hotels, so that they are repeatable and free.
 
 The set is small, so treat it as a smoke test. It measures whether plans are valid, not whether they
 are good.
@@ -133,8 +155,8 @@ Known limits:
 
 - Food and activity costs, and facts such as opening hours or free entry, come from the LLM and
   are not verified.
-- Flights have no dates or times, so overnight arrivals are not planned for.
-- City lookup covers places with about 15,000 people or more.
+- City lookup covers places with about 15,000 people or more, so small towns such as Zermatt are
+  planned from a nearby city, with a warning. Two places with one name resolve to the larger.
 
 ### Intake
 
@@ -156,5 +178,7 @@ Known limits:
 ## Data sources
 
 - City data: [GeoNames](https://www.geonames.org/) (CC BY 4.0), through geonamescache
+- Airports: [OurAirports](https://ourairports.com/data/) (public domain), scheduled flights only
+- Flights and hotels: Google, through [SerpApi](https://serpapi.com)
 - Weather: [Open-Meteo](https://open-meteo.com/) (CC BY 4.0)
 - Exchange rates: [Rates By Exchange Rate API](https://www.exchangerate-api.com)

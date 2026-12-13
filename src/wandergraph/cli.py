@@ -2,18 +2,20 @@
 
 import sys
 from collections.abc import Iterable
+from datetime import date, timedelta
 
 from pydantic import ValidationError
 
 from wandergraph.agent import AgentLLM, PlanningSession, PlanResult, PlanStatus
-from wandergraph.config import get_settings
+from wandergraph.config import Settings, get_settings
+from wandergraph.google_travel import SerpApiProvider, last_day_on_sale
 from wandergraph.intake import MessageTooLongError, run_intake
 from wandergraph.limits import UsageLimiter
 from wandergraph.live_data import new_client
 from wandergraph.llm import HostedLLM, LLMUnavailableError, LLMWithBackup
 from wandergraph.review import Approval, Decision, DecisionError
 from wandergraph.schemas import IntakeResult, IntakeStatus, TripRequest
-from wandergraph.travel_options import SampleTravelProvider
+from wandergraph.travel_options import FlightOption, SampleTravelProvider
 
 MAX_ROUNDS = 3
 
@@ -37,7 +39,7 @@ def main() -> int:
         llm: AgentLLM = HostedLLM(settings, limiter=limiter)
         if settings.backup:
             llm = LLMWithBackup(llm, HostedLLM(settings.backup, limiter=limiter), _say_switched)
-        return _converse(message, llm)
+        return _converse(message, llm, settings)
     except (LLMUnavailableError, MessageTooLongError) as error:
         print(error, file=sys.stderr)
         return 1
@@ -49,7 +51,7 @@ def _say_switched(why: str) -> None:
     print(f"  ... {why} Switching to the backup provider.", file=sys.stderr)
 
 
-def _converse(message: str, llm: AgentLLM) -> int:
+def _converse(message: str, llm: AgentLLM, settings: Settings) -> int:
     for round_number in range(1, MAX_ROUNDS + 1):
         result = run_intake(message, llm)
         for text in result.ignored_text:
@@ -61,7 +63,10 @@ def _converse(message: str, llm: AgentLLM) -> int:
         if result.status is IntakeStatus.READY:
             correction = _confirm(result)
             if not correction:
-                return _plan(result.request, llm)
+                trip = result.request
+                if settings.serpapi_api_key:
+                    trip = _with_exact_date(trip)
+                return _plan(trip, llm, settings) if trip else 1
             message += f"\ncorrection: {correction}"
             continue
         if round_number == MAX_ROUNDS or not sys.stdin.isatty():
@@ -96,12 +101,43 @@ def _confirm(result: IntakeResult) -> str:
     return input("Press Enter if this is right, or type what to correct: ").strip()
 
 
-def _plan(request: TripRequest, llm: AgentLLM) -> int:
+def _with_exact_date(trip: TripRequest, today: date | None = None) -> TripRequest | None:
+    """Real fares need an exact day, so ask for one if the user only gave a month."""
+    today = today or date.today()
+    start = trip.start_date
+    while True:
+        if start:
+            end = start + timedelta(days=trip.duration_days - 1)
+            if start <= today:
+                print("Real flights can only be searched from tomorrow on.")
+            elif end > last_day_on_sale(today):
+                print(f"Flights are only on sale until about {last_day_on_sale(today)}.")
+            else:
+                month = start.strftime("%Y-%m")
+                return trip.model_copy(update={"start_date": start, "travel_month": month})
+        if not sys.stdin.isatty():
+            print("Real flights need an exact departure date, such as 10 January 2027.")
+            return None
+        answer = input(f"Which day do you leave? (like {trip.travel_month}-10, or just 10): ")
+        answer = answer.strip()
+        if answer.isdecimal():
+            answer = f"{trip.travel_month}-{int(answer):02d}"
+        try:
+            start = date.fromisoformat(answer)
+        except ValueError:
+            start = None
+            print("That isn't a valid date.")
+
+
+def _plan(request: TripRequest, llm: AgentLLM, settings: Settings) -> int:
     with new_client() as client:
+        provider = SampleTravelProvider()
+        if settings.serpapi_api_key:
+            provider = SerpApiProvider(settings.serpapi_api_key, client)
         session = PlanningSession(
             request,
             llm,
-            SampleTravelProvider(),
+            provider,
             client,
             on_step=lambda step: print(f"  ... {step}", file=sys.stderr),
         )
@@ -156,15 +192,20 @@ def format_result(result: PlanResult) -> str:
 
     plan, costs = result.plan, result.plan.costs
     lines = ["", plan.summary, "", "FLIGHTS"]
-    lines += [
-        f"- {flight.origin.label} to {flight.destination.label}: {flight.name}, {flight.hours} h"
-        for flight in plan.flights
-    ]
+    for flight in plan.flights:
+        lines += _describe_flight(flight)
     if plan.stays:
         lines += ["", "HOTELS"]
-        lines += _bullets(f"{stay.hotel.name}: {stay.nights} nights" for stay in plan.stays)
+        for stay in plan.stays:
+            rating = f", rated {stay.hotel.rating} out of 5" if stay.hotel.rating else ""
+            lines.append(f"- {stay.hotel.name}{rating}")
+            lines.append(
+                f"  {stay.check_in:%d %b} to {stay.check_out:%d %b}, nights: {stay.nights}"
+            )
+            lines.append(f"  {stay.hotel.price_usd} USD a night per room")
     for day in plan.days:
-        lines += ["", f"DAY {day.day}: {day.city}"]
+        today = plan.start_date + timedelta(days=day.day - 1)
+        lines += ["", f"DAY {day.day} ({today:%a %d %b}): {day.city}"]
         lines += _bullets(f"{item.time_of_day}: {item.description}" for item in day.activities)
 
     lines += ["", f"ESTIMATED COST ({costs.currency}, whole group)"]
@@ -176,9 +217,24 @@ def format_result(result: PlanResult) -> str:
     if result.concerns:
         lines += ["", "PLEASE CHECK", *_bullets(result.concerns)]
     lines += ["", "NOTES", *_bullets(result.notes)]
+    options = [*plan.flights, *(stay.hotel for stay in plan.stays)]
+    if links := dict.fromkeys(option.link for option in options if option.link):
+        lines += ["", "SEE THESE ON GOOGLE", *_bullets(links)]
     if result.notice:
         lines += ["", result.notice]
     return "\n".join(lines)
+
+
+def _describe_flight(flight: FlightOption) -> list[str]:
+    lines = [f"- {flight.origin.label} to {flight.destination.label}: {flight.name}"]
+    if flight.is_live:
+        lines.append(
+            f"  {flight.from_airport} {flight.departs:%d %b %H:%M} to "
+            f"{flight.to_airport} {flight.arrives:%d %b %H:%M}"
+        )
+    stops = {0: "direct", 1: "1 stop"}.get(flight.stops, f"{flight.stops} stops")
+    lines.append(f"  {flight.hours} h, {stops}, {flight.price_usd} USD per person")
+    return lines
 
 
 def _bullets(items: Iterable[str]) -> list[str]:

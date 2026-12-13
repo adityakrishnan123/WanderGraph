@@ -1,10 +1,10 @@
-"""Flights and hotels.
+"""Flights and hotels, and where they come from.
 
-Real prices need paid or approved APIs, so this ships with a provider that makes sample data.
-Its prices grow with distance and never change between runs, which keeps tests repeatable.
-To use a real service, write another class with the same two methods.
+SampleTravelProvider makes up options. Its prices grow with distance and never change, which keeps
+tests and evaluations repeatable and free. google_travel.py has the provider with real results.
 """
 
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from typing import Literal, Protocol
@@ -20,9 +20,16 @@ class FlightOption(BaseModel):
     mode: Literal["flight", "road"]
     origin: City
     destination: City
+    from_airport: str = ""
+    to_airport: str = ""
+    departs: datetime  # both times are local
+    arrives: datetime
     stops: int
     hours: float
     price_usd: Decimal  # one way, per person
+    is_live: bool = False  # false for made-up or estimated options
+    link: str = ""
+    note: str = ""  # something the user should know
 
 
 class HotelOption(BaseModel):
@@ -32,59 +39,88 @@ class HotelOption(BaseModel):
     destination: str = ""  # the requested destination this stay is for
     city: City
     price_usd: Decimal  # per night, for a room for two
+    check_in: date  # the dates this price is for
+    check_out: date
+    rating: float | None = None  # out of 5
+    is_live: bool = False
+    link: str = ""
 
 
 class TravelProvider(Protocol):
-    def flights(self, origin: City, destination: City) -> list[FlightOption]: ...
+    is_live: bool
+    notes: tuple[str, ...]  # what the user must know about these prices
 
-    def hotels(self, city: City) -> list[HotelOption]: ...
+    def flights(
+        self, origin: City, destination: City, day: date, travelers: int
+    ) -> list[FlightOption]: ...
+
+    def hotels(
+        self, city: City, check_in: date, check_out: date, travelers: int
+    ) -> list[HotelOption]: ...
 
 
 class SampleTravelProvider:
-    def flights(self, origin: City, destination: City) -> list[FlightOption]:
+    is_live = False
+    notes = ("Flight and hotel prices are sample data, not real offers.",)
+
+    def flights(
+        self, origin: City, destination: City, day: date, travelers: int
+    ) -> list[FlightOption]:
         km = distance_km(origin, destination)
-        route = {"origin": origin, "destination": destination}
         if km <= NEARBY_KM:
-            return [
-                FlightOption(
-                    name="Sample road transfer",
-                    mode="road",
-                    stops=0,
-                    hours=round(0.5 + km / 50, 1),
-                    price_usd=_price(5 + km * 0.1, origin.id, destination.id),
-                    **route,
-                )
-            ]
+            return [ground_transfer(origin, destination, day, "Sample road transfer")]
         base = 35 + km * 0.045
+        options = (("Saver (1 stop)", 1, 4, 0.85, "saver"), ("Direct", 0, 1, 1.15, "direct"))
         return [
             FlightOption(
-                name="Sample Saver (1 stop)",
+                name=f"Sample {name}",
                 mode="flight",
-                stops=1,
-                hours=round(4 + km / 800, 1),
-                price_usd=_price(base * 0.85, origin.id, destination.id, "saver"),
-                **route,
-            ),
-            FlightOption(
-                name="Sample Direct",
-                mode="flight",
-                stops=0,
-                hours=round(1 + km / 800, 1),
-                price_usd=_price(base * 1.15, origin.id, destination.id, "direct"),
-                **route,
-            ),
+                origin=origin,
+                destination=destination,
+                stops=stops,
+                hours=round(extra + km / 800, 1),
+                price_usd=_price(base * factor, origin.id, destination.id, key),
+                **_assumed_times(day, extra + km / 800),
+            )
+            for name, stops, extra, factor, key in options
         ]
 
-    def hotels(self, city: City) -> list[HotelOption]:
+    def hotels(
+        self, city: City, check_in: date, check_out: date, travelers: int
+    ) -> list[HotelOption]:
         return [
             HotelOption(
                 name=f"Sample {tier} hotel in {city.name}",
                 tier=tier,
                 city=city,
                 price_usd=_price(base, city.id, tier),
+                check_in=check_in,
+                check_out=check_out,
             )
             for tier, base in (("budget", 25), ("mid-range", 70), ("comfort", 160))
         ]
+
+
+def ground_transfer(origin: City, destination: City, day: date, name: str) -> FlightOption:
+    """Estimate a trip by road or rail, for places too close to fly between."""
+    km = distance_km(origin, destination)
+    hours = 0.5 + km / 50
+    return FlightOption(
+        name=name,
+        mode="road",
+        origin=origin,
+        destination=destination,
+        stops=0,
+        hours=round(hours, 1),
+        price_usd=_price(5 + km * 0.1, origin.id, destination.id),
+        **_assumed_times(day, hours),
+    )
+
+
+def _assumed_times(day: date, hours: float) -> dict[str, datetime]:
+    """A start at 09:00, for options without a real timetable."""
+    departs = datetime.combine(day, time(9))
+    return {"departs": departs, "arrives": departs + timedelta(hours=hours)}
 
 
 def _price(base: float, *key: object) -> Decimal:

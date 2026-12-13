@@ -4,13 +4,13 @@ Errors are returned to the LLM as data, so it can correct itself. Everything fou
 here, so later stages use the real results instead of the LLM's retelling of them.
 """
 
-from datetime import date
+from datetime import date, timedelta
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from wandergraph.live_data import DataUnavailableError, Weather, typical_weather
-from wandergraph.places import City, find_city, is_city_name, is_nearby
+from wandergraph.places import City, distance_km, find_city, is_city_name, is_in, is_nearby
 from wandergraph.schemas import TripRequest
 from wandergraph.travel_options import FlightOption, HotelOption, TravelProvider
 
@@ -30,20 +30,23 @@ class _Arguments(BaseModel):
 
 
 class SearchFlights(_Arguments):
-    """Find one-way travel between two cities. Search each leg separately, including the return."""
+    """Find one-way travel between two cities on one date. Search each leg separately."""
 
     from_city: str
     from_country_code: str = _country_code()
     to_city: str
     to_country_code: str = _country_code()
+    travel_date: date = Field(description="Departure date, YYYY-MM-DD.")
 
 
 class SearchHotels(_Arguments):
-    """Find hotels in a city."""
+    """Find hotels in a city for the nights you will really be there."""
 
     destination: str = Field(description="The requested destination this stay is for, as written.")
     city: str
     country_code: str = _country_code()
+    check_in: date = Field(description="YYYY-MM-DD. The day the flight there arrives.")
+    check_out: date = Field(description="YYYY-MM-DD. The day the next flight leaves.")
 
 
 class GetWeather(_Arguments):
@@ -60,6 +63,9 @@ class Toolbox:
         self.flights: dict[str, FlightOption] = {}
         self.hotels: dict[str, HotelOption] = {}
         self.weather: dict[int, Weather] = {}
+        self.failures: list[str] = []  # services that failed, to explain missing options
+        self.start = request.start_date or date.fromisoformat(f"{request.travel_month}-01")
+        self.end = self.start + timedelta(days=request.duration_days - 1)
         self._request = request
         self._provider = provider
         self._client = client
@@ -102,6 +108,8 @@ class Toolbox:
             try:
                 self._finished[key] = function(parsed)
             except (ToolError, DataUnavailableError) as error:
+                if isinstance(error, DataUnavailableError) and str(error) not in self.failures:
+                    self.failures.append(str(error))
                 return {"error": str(error)}  # not saved, so the same call can be retried
         return self._finished[key]
 
@@ -114,20 +122,26 @@ class Toolbox:
         return None
 
     def flights_out(self) -> list[FlightOption]:
-        return [f for f in self.flights.values() if self.home and is_nearby(f.origin, self.home)]
+        return [
+            f
+            for f in self.flights.values()
+            if self.home and is_nearby(f.origin, self.home) and f.departs.date() == self.start
+        ]
 
     def flights_back(self) -> list[FlightOption]:
         return [
-            f for f in self.flights.values() if self.home and is_nearby(f.destination, self.home)
+            f
+            for f in self.flights.values()
+            if self.home and is_nearby(f.destination, self.home) and f.departs.date() == self.end
         ]
 
     def missing(self) -> list[str]:
         """What must still be found before a plan is possible."""
         gaps = []
         if not self.flights_out():
-            gaps.append(f"flights leaving {self._request.origin}")
+            gaps.append(f"flights leaving {self._request.origin} on {self.start}")
         if not self.flights_back():
-            gaps.append(f"flights back to {self._request.origin}")
+            gaps.append(f"flights back to {self._request.origin} on {self.end}")
         if self._request.duration_days > 1:
             covered = {hotel.destination for hotel in self.hotels.values()}
             gaps += [f"hotels for {d}" for d in self._request.destinations if d not in covered]
@@ -149,7 +163,15 @@ class Toolbox:
     def _search_flights(self, args: SearchFlights) -> dict:
         origin = _city(args.from_city, args.from_country_code)
         destination = _city(args.to_city, args.to_country_code)
-        found = self._provider.flights(origin, destination)
+        self._check_dates(args.travel_date)
+        found = self._provider.flights(
+            origin, destination, args.travel_date, self._request.travelers
+        )
+        if not found:
+            raise ToolError(
+                f"No flights from {origin.label} to {destination.label} on {args.travel_date}. "
+                "Try a larger city nearby."
+            )
         for flight in found:
             flight.id = f"F{len(self.flights) + 1}"
             self.flights[flight.id] = flight
@@ -160,12 +182,27 @@ class Toolbox:
         destination = names.get(args.destination.casefold())
         if destination is None:
             raise ToolError(f"destination must be one of: {', '.join(self._request.destinations)}.")
-        found = self._provider.hotels(_city(args.city, args.country_code))
+        self._check_dates(args.check_in, args.check_out)
+        if args.check_in >= args.check_out:
+            raise ToolError("check_out must be after check_in.")
+        city = _city(args.city, args.country_code)
+        if is_in(city, destination) is False:
+            km = distance_km(city, find_city(destination, city.country_code))
+            raise ToolError(
+                f"{city.label} is {km:.0f} km from {destination}. Search in {destination} itself."
+            )
+        found = self._provider.hotels(city, args.check_in, args.check_out, self._request.travelers)
+        if not found:
+            raise ToolError(f"No hotels found in {city.label}. Try a larger city nearby.")
         for hotel in found:
             hotel.id = f"H{len(self.hotels) + 1}"
             hotel.destination = destination
             self.hotels[hotel.id] = hotel
         return {"options": [describe_hotel(hotel) for hotel in found]}
+
+    def _check_dates(self, *days: date) -> None:
+        if any(not self.start <= day <= self.end for day in days):
+            raise ToolError(f"Dates must be from {self.start} to {self.end}.")
 
     def _get_weather(self, args: GetWeather) -> dict:
         return self._look_up_weather(_city(args.city, args.country_code)).model_dump()
@@ -191,6 +228,9 @@ def describe_flight(flight: FlightOption) -> dict:
         "mode": flight.mode,
         "from": flight.origin.label,
         "to": flight.destination.label,
+        "option": flight.name,
+        "departs": f"{flight.departs:%Y-%m-%d %H:%M}",
+        "arrives": f"{flight.arrives:%Y-%m-%d %H:%M}",
         "stops": flight.stops,
         "hours": flight.hours,
         "usd_per_person": float(flight.price_usd),
@@ -202,7 +242,11 @@ def describe_hotel(hotel: HotelOption) -> dict:
         "id": hotel.id,
         "destination": hotel.destination,
         "city": hotel.city.label,
+        "name": hotel.name,
         "tier": hotel.tier,
+        "rating": hotel.rating,
+        "check_in": str(hotel.check_in),
+        "check_out": str(hotel.check_out),
         "usd_per_room_per_night": float(hotel.price_usd),
     }
 

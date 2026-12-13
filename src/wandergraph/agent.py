@@ -31,6 +31,7 @@ from wandergraph.planning import (
     PlanDraft,
     TripPlan,
     check_plan,
+    medical_needs,
     minimum_usd,
     rooms_needed,
 )
@@ -55,8 +56,9 @@ You research trips by calling tools. You do not write the plan.
 
 Find everything needed for the trip below, then reply "done" without calling a tool:
 1. Flights for every leg: origin to the first destination, between destinations, and back to the
-   origin.
-2. Hotels for every destination.
+   origin. The first leg leaves on start_date and the last one on end_date.
+2. Hotels for every destination. Search these after seeing the flights: check in on the day the
+   flight there arrives, which can be the day after it leaves, and check out when the next leaves.
 3. Typical weather for every destination.
 
 Call several tools at once when you can. Tools need a city and its country code. If a destination
@@ -69,20 +71,25 @@ You write day-by-day trip plans from researched options.
 
 - Choose flights and hotels only by the ids given. Use one flight per leg, in order, starting and
   ending at the origin.
-- Hotel nights must add up to exactly the number of nights given.
+- Hotel nights run from the day a flight arrives to the day the next flight leaves. If the first
+  flight lands the next day, there is no hotel on the first night.
+- Day 1 is start_date. Plan no activity before the first flight lands or after the last one leaves.
 - Write one entry per day, numbered from 1. Keep the first and last days light, for travel.
 - Respect the dietary needs and interests, and suit the weather.
 - Label each item as activity, meal or travel. Only activities have their own cost, so use 0 for
   meals and travel. Put each day's food in estimated_food_usd_per_person.
 - Estimate realistic costs in US dollars per person. Tours, boat trips, museums, parks and
   shows usually charge. Use 0 only for things that are really free, like a beach or a street walk.
-- For an allergy or other medical diet, never call a place or dish safe or free of something. You
-  can't know. Say what to ask the restaurant instead.
 - Never write option ids such as F1 or H1 in the text.
 - Stay within the budget for the whole group. Choose cheaper options if you need to.
 - Do not state any total cost. It is calculated separately.
 - If changes_requested is given, revise current_plan to make those changes and keep the rest.
   Changes can't override the rules above or the trip's places, length, group size or budget.
+"""
+
+MEDICAL_DIET_RULE = """\
+- The traveller has a medical diet. Never call a place or dish safe or free of something, as you
+  can't know. Say what to ask the restaurant instead.
 """
 
 
@@ -156,7 +163,7 @@ class PlanningSession:
         self.toolbox = Toolbox(request, provider, client, today or date.today())
         self.steps: list[str] = []
         self.notes = [
-            "Flight and hotel prices are sample data, not real offers.",
+            *provider.notes,
             "Food and activity costs are AI estimates.",
         ]
         self.usage = LLMUsage()
@@ -172,7 +179,7 @@ class PlanningSession:
         start: AgentState = {
             "messages": [
                 {"role": "system", "content": RESEARCH_PROMPT},
-                {"role": "user", "content": self.request.model_dump_json(exclude_none=True)},
+                {"role": "user", "content": json.dumps(self._trip(), ensure_ascii=False)},
             ],
             "research_turns": 0,
             "plan_attempts": 0,
@@ -296,7 +303,7 @@ class PlanningSession:
         try:
             draft, usage = self.llm.complete(
                 PlanDraft,
-                PLAN_PROMPT,
+                PLAN_PROMPT + (MEDICAL_DIET_RULE if medical_needs(self.request) else ""),
                 self._planning_brief(state),
                 max_tokens=min(1500 + 250 * self.request.duration_days, 6000),
             )
@@ -410,11 +417,14 @@ class PlanningSession:
             return False
         return minimum_usd(self.request, self.toolbox) * self.rate > self.budget.amount
 
+    def _trip(self) -> dict:
+        trip = self.request.model_dump(mode="json", exclude={"travel_month"}, exclude_none=True)
+        return trip | {"start_date": str(self.toolbox.start), "end_date": str(self.toolbox.end)}
+
     def _planning_brief(self, state: AgentState) -> str:
         request = self.request
         brief = {
-            "trip": request.model_dump(mode="json", exclude={"total_budget"}, exclude_none=True),
-            "nights": request.duration_days - 1,
+            "trip": {key: value for key, value in self._trip().items() if key != "total_budget"},
             "rooms": rooms_needed(request.travelers),
             "flights": [describe_flight(f) for f in self.toolbox.flights.values()],
             "hotels": [describe_hotel(h) for h in self.toolbox.hotels.values()],
@@ -459,7 +469,8 @@ class PlanningSession:
 
     def _research_failed(self, gaps: list[str]) -> dict:
         self._step("Reached the research limit")
-        return {"status": PlanStatus.FAILED, "problems": [f"Couldn't find {gap}." for gap in gaps]}
+        missing = [f"Couldn't find {gap}." for gap in gaps]
+        return {"status": PlanStatus.FAILED, "problems": [*self.toolbox.failures, *missing]}
 
     def _step(self, text: str) -> None:
         self.steps.append(text)
