@@ -3,11 +3,12 @@
 import sys
 from collections.abc import Iterable
 from datetime import date, timedelta
+from decimal import Decimal
 
 from pydantic import ValidationError
 
 from wandergraph.agent import AgentLLM, PlanningSession, PlanResult, PlanStatus
-from wandergraph.choices import Choice
+from wandergraph.choices import Choice, ChoiceGroup
 from wandergraph.config import Settings, get_settings
 from wandergraph.google_travel import SerpApiProvider, last_day_on_sale
 from wandergraph.intake import MessageTooLongError, run_intake
@@ -171,9 +172,11 @@ def _plan(request: TripRequest, llm: AgentLLM, settings: Settings) -> int:
 
 def _ask_decision(result: PlanResult) -> Decision:
     """Ask until the answer is clear. Nothing counts as approval except typing it."""
-    keys = [choice.key for group in result.choices for choice in group.choices]
+    places = [group for group in result.choices if group.kind == "place"]
+    keys = [c.key for group in result.choices if group.kind != "place" for c in group.choices]
     while True:
         pick = f"pick 1-{len(keys)}, " if keys else ""
+        pick += "swap, " if places else ""
         question = f"\napprove, {pick}change ({result.revisions_left} left) or cancel? "
         answer = input(question).strip()
         action, _, rest = answer.partition(" ")
@@ -182,6 +185,10 @@ def _ask_decision(result: PlanResult) -> Decision:
             return Decision(action="change", feedback=rest or input("What should change? "))
         if action == "pick" and rest.isdecimal() and 1 <= int(rest) <= len(keys):
             return Decision(action="pick", choice=keys[int(rest) - 1])
+        if action == "swap" and not rest and places:
+            if key := _ask_place(places, result.plan.costs.currency):
+                return Decision(action="pick", choice=key)
+            continue
         if action == "cancel" and not rest:
             return Decision(action="cancel")
         if action == "approve" and not rest:
@@ -192,7 +199,48 @@ def _ask_decision(result: PlanResult) -> Decision:
                 return Decision(action="approve", accept_concerns=True)
             continue
         picking = "pick and a number, " if keys else ""
+        picking += "swap, " if places else ""
         print(f"Please type approve, cancel, {picking}or change followed by what to change.")
+
+
+def _ask_place(groups: list[ChoiceGroup], currency: str) -> str | None:
+    """Choose an item in the day plan, then what to put there. Returns None to go back."""
+    print("\nWhat do you want to swap?")
+    items = [f"{group.title}: {group.choices[0].option.name}" for group in groups]
+    number = _ask_number(items)
+    if number is None:
+        return None
+    others = groups[number].choices[1:]
+    print(f"\nInstead of {groups[number].choices[0].option.name}:")
+    is_meal = groups[number].title.endswith("meal")
+    number = _ask_number([_describe_place(choice, is_meal, currency) for choice in others])
+    return None if number is None else others[number].key
+
+
+def _ask_number(lines: list[str]) -> int | None:
+    for number, line in enumerate(lines, start=1):
+        print(f"  {number:>2}. {line}")
+    while answer := input(f"Number 1-{len(lines)}, or Enter to go back: ").strip():
+        if answer.isdecimal() and 1 <= int(answer) <= len(lines):
+            return int(answer) - 1
+    return None
+
+
+def _describe_place(choice: Choice, is_meal: bool, currency: str) -> str:
+    place = choice.option
+    details = [place.name]
+    if place.type:
+        details.append(place.type)
+    if place.rating:
+        details.append(f"rated {place.rating}")
+    if not is_meal:
+        if place.is_always_open:
+            details.append("always open, counted as free")
+        if choice.cost_change is None:
+            details.append("new total shown after you pick")
+        else:
+            details.append(_describe_change(choice.cost_change, currency))
+    return ", ".join(details)
 
 
 def format_result(result: PlanResult) -> str:
@@ -249,6 +297,8 @@ def _describe_choices(result: PlanResult) -> list[str]:
         "YOUR OPTIONS (* is in your plan, + and - show the change in travel and hotel cost)",
     ]
     for group in result.choices:
+        if group.kind == "place":
+            continue  # there are many, so they are shown by "swap"
         if group.kind == "flight":
             leg = plan.flights[group.slot]
             title = f"Travel, {leg.origin.name} to {leg.destination.name}, {leg.departs:%d %b}"
@@ -263,6 +313,8 @@ def _describe_choices(result: PlanResult) -> list[str]:
                 f"{'*' if choice.in_plan else ' '} {number:>2}. {_describe_option(choice)}"
             )
             lines.append(f"       {_describe_effect(choice, plan.costs.currency)}")
+    if any(group.kind == "place" for group in result.choices):
+        lines += ["", "Type swap to change a restaurant or sight."]
     return lines
 
 
@@ -283,6 +335,10 @@ def _describe_option(choice: Choice) -> str:
     return f"{option.name}, {times}{stops}"
 
 
+def _describe_change(amount: Decimal, currency: str) -> str:
+    return f"{amount:+,.0f} {currency}" if round(amount) else "same cost"
+
+
 def _describe_effect(choice: Choice, currency: str) -> str:
     option = choice.option
     if isinstance(option, HotelOption):
@@ -294,7 +350,7 @@ def _describe_effect(choice: Choice, currency: str) -> str:
     parts = [price]
     if choice.cost_change is not None:
         about = "about " if choice.changes_nights else ""
-        parts.append(f"{about}{choice.cost_change:+,.0f} {currency}")
+        parts.append(about + _describe_change(choice.cost_change, currency))
     if choice.changes_nights:
         parts.append("changes your hotel nights")
     if choice.rewrites_days:

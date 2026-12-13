@@ -1,9 +1,9 @@
-"""Other flights and hotels the user can pick instead of the ones in the plan.
+"""Other flights, hotels, restaurants and sights the user can pick for the plan.
 
 They come from searches already made. Code works out what each would do to the plan and its cost.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from itertools import pairwise
 from typing import Literal
@@ -11,25 +11,30 @@ from typing import Literal
 from pydantic import BaseModel
 
 from wandergraph.planning import (
+    Activity,
     PlanDraft,
     StayChoice,
     TripPlan,
+    city_on,
     dated_stays,
+    needs_ticket,
     rooms_needed,
     route_problems,
     stay_problems,
 )
+from wandergraph.prices import PricedItem
 from wandergraph.schemas import TripRequest
 from wandergraph.tools import Toolbox
-from wandergraph.travel_options import FlightOption, HotelOption
+from wandergraph.travel_options import PARTS_OF_DAY, FlightOption, HotelOption, Place
 
 MAX_HOTELS = 5
+MAX_PLACES = 6
 SMALL_SHIFT = timedelta(hours=1)
 
 
 class Choice(BaseModel):
     key: str  # what a decision refers to
-    option: FlightOption | HotelOption
+    option: FlightOption | HotelOption | Place
     in_plan: bool = False
     cost_change: Decimal | None = None  # for the whole group. None if a price is unknown
     changes_nights: bool = False
@@ -37,15 +42,20 @@ class Choice(BaseModel):
 
 
 class ChoiceGroup(BaseModel):
-    """The options for one leg or one stay."""
+    """The options for one leg, one stay, or one item in the day plan."""
 
-    kind: Literal["flight", "hotel"]
-    slot: int  # which leg or stay
+    kind: Literal["flight", "hotel", "place"]
+    slot: int  # which leg, stay or item, counted from the start of the trip
+    title: str = ""
     choices: list[Choice]
 
 
 def find_choices(
-    plan: TripPlan, request: TripRequest, toolbox: Toolbox, rate: Decimal
+    plan: TripPlan,
+    request: TripRequest,
+    toolbox: Toolbox,
+    rate: Decimal,
+    prices: dict[str, PricedItem],
 ) -> list[ChoiceGroup]:
     groups = [
         ChoiceGroup(
@@ -61,6 +71,7 @@ def find_choices(
         )
         for slot in range(len(plan.stays))
     ]
+    groups += _place_groups(plan, toolbox, prices, request.travelers * rate)
     return [group for group in groups if len(group.choices) > 1]
 
 
@@ -73,6 +84,14 @@ def swap(
 ) -> PlanDraft:
     """Put the choice in the draft. This may search for hotels, if the nights change."""
     option = choice.option
+    if isinstance(option, Place):
+        copy = draft.model_copy(deep=True)
+        item = [item for day in copy.days for item in day.activities][group.slot]
+        if item.place:
+            copy.summary = copy.summary.replace(item.place, option.name)
+        item.place = option.name
+        item.description = f"{'Eat at' if item.kind == 'meal' else 'Visit'} {option.name}."
+        return copy
     if isinstance(option, HotelOption):
         stays = [stay.model_copy() for stay in draft.stays]
         stays[group.slot].hotel_id = option.id
@@ -162,6 +181,57 @@ def _flight_choices(
             )
         )
     return choices
+
+
+def _place_groups(
+    plan: TripPlan, toolbox: Toolbox, prices: dict[str, PricedItem], per_usd: Decimal
+) -> list[ChoiceGroup]:
+    """Other restaurants for each meal and other sights for each activity, if open by then."""
+    used = {item.place.casefold() for day in plan.days for item in day.activities}
+    groups, slot = [], -1
+    for day in plan.days:
+        today = plan.start_date + timedelta(days=day.day - 1)
+        city = city_on(plan, day.day)
+        for item in day.activities:
+            slot += 1
+            begins, ends = (
+                datetime.combine(today, time(hour)) for hour in PARTS_OF_DAY[item.time_of_day]
+            )
+            travelling = ends <= plan.flights[0].arrives or begins >= plan.flights[-1].departs
+            if item.kind == "travel" or travelling:
+                continue
+            found = toolbox.restaurants if item.kind == "meal" else toolbox.sights
+            others = [
+                place
+                for place in found.get(city.id, [])
+                if place.name.casefold() not in used and place.is_open(today, item.time_of_day)
+            ]
+            if item.kind == "meal":  # sights keep Google's order, as many have no rating
+                others.sort(key=lambda place: -(place.rating or 0))
+            current = toolbox.place(item.place) or Place(name=item.place or item.description)
+            before = _ticket_usd(item, toolbox, prices)
+            choices = [Choice(key=f"place-{slot}", option=current, in_plan=True)]
+            for place in others[:MAX_PLACES]:
+                after = _ticket_usd(item.model_copy(update={"place": place.name}), toolbox, prices)
+                known = before is not None and after is not None
+                choices.append(
+                    Choice(
+                        key=f"place-{slot}-{place.name}",
+                        option=place,
+                        cost_change=_money((after - before) * per_usd) if known else None,
+                    )
+                )
+            title = f"Day {day.day} {item.time_of_day}, {item.kind}"
+            groups.append(ChoiceGroup(kind="place", slot=slot, title=title, choices=choices))
+    return groups
+
+
+def _ticket_usd(item: Activity, toolbox: Toolbox, prices: dict[str, PricedItem]) -> Decimal | None:
+    """The ticket price if it is known. Meals are all counted at the city's usual price."""
+    if not needs_ticket(item, toolbox):
+        return Decimal(0)
+    found = prices.get(item.place)
+    return found.best.usd if found and found.best else None
 
 
 def _stays_for(flights: list[FlightOption], plan: TripPlan) -> list[StayChoice] | None:

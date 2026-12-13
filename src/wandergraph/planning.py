@@ -15,7 +15,7 @@ from wandergraph.places import City, distance_km, is_in, is_nearby
 from wandergraph.prices import PricedItem, PriceQuestion
 from wandergraph.schemas import TripRequest
 from wandergraph.tools import Toolbox, matches_origin
-from wandergraph.travel_options import FlightOption, HotelOption
+from wandergraph.travel_options import PARTS_OF_DAY, FlightOption, HotelOption
 
 MIN_ACTIVITIES_TO_PRICE = 4
 MEALS_PER_DAY = 3
@@ -31,7 +31,6 @@ AFTER_ARRIVAL = {"flight": timedelta(hours=2), "transit": _ANY_HOUR, "road": _AN
 BEFORE_LEAVING = {"flight": timedelta(hours=3), "transit": _ANY_HOUR, "road": _ANY_HOUR}
 MIN_STOP = BEFORE_LEAVING
 _ARRIVING = re.compile(r"\barriv|\bcheck(ing)?[ -]?in|\bhotel\b|\bland(s|ing)?\b", re.I)
-_TIMES_OF_DAY = {"morning": (8, 12), "afternoon": (12, 17), "evening": (17, 23)}
 
 # Getting these wrong can hurt someone, unlike an ordinary food preference.
 _MEDICAL_DIET = re.compile(
@@ -155,7 +154,7 @@ def price_questions(plan: TripPlan, toolbox: Toolbox) -> list[PriceQuestion]:
     tickets = {}
     for day in plan.days:
         for item in day.activities:
-            if _needs_ticket(item, toolbox):
+            if needs_ticket(item, toolbox):
                 known = toolbox.place(item.place)
                 city = day.city.split(",")[0]
                 tickets[item.place] = PriceQuestion(
@@ -194,9 +193,9 @@ def apply_prices(
 
     food = activities = Decimal(0)
     for day in plan.days:
-        food += usd(_meal_label(_city_on(plan, day.day))) * MEALS_PER_DAY
+        food += usd(_meal_label(city_on(plan, day.day).name)) * MEALS_PER_DAY
         for item in day.activities:
-            if _needs_ticket(item, toolbox):
+            if needs_ticket(item, toolbox):
                 activities += usd(item.place)
             elif item.kind == "activity" and not item.place and item.estimated_usd_per_person:
                 unpriced[item.description] = None
@@ -210,7 +209,7 @@ def apply_prices(
     )
 
 
-def _needs_ticket(item: Activity, toolbox: Toolbox) -> bool:
+def needs_ticket(item: Activity, toolbox: Toolbox) -> bool:
     if item.kind != "activity" or not item.place.strip():
         return False
     known = toolbox.place(item.place)
@@ -225,14 +224,14 @@ def _cities(plan: TripPlan) -> list[City]:
     return [stay.hotel.city for stay in plan.stays] or [plan.flights[0].destination]
 
 
-def _city_on(plan: TripPlan, day: int) -> str:
+def city_on(plan: TripPlan, day: int) -> City:
     """The city whose hotel is used that day, or the closest one in time."""
     today = plan.start_date + timedelta(days=day - 1)
     current = _cities(plan)[0]
     for stay in plan.stays:
         if stay.check_in <= today:
             current = stay.hotel.city
-    return current.name
+    return current
 
 
 def medical_needs(request: TripRequest) -> list[str]:
@@ -361,14 +360,18 @@ def stay_problems(
 
 
 def _place_problems(draft: PlanDraft, toolbox: Toolbox) -> list[str]:
-    """Check opening days, and that no price is stated without a source."""
+    """Check opening hours, and that no price is stated without a source."""
     problems = []
     for day in draft.days:
-        weekday = f"{toolbox.start + timedelta(days=day.day - 1):%A}"
+        today = toolbox.start + timedelta(days=day.day - 1)
         for item in day.activities:
             known = toolbox.place(item.place) if item.place else None
-            if known and known.hours.get(weekday.lower(), "").casefold().startswith("closed"):
-                problems.append(f"{known.name} is closed on {weekday}, day {day.day}.")
+            if known and not known.is_open(today, item.time_of_day):
+                hours = known.hours[f"{today:%A}".lower()]
+                problems.append(
+                    f"{known.name} is not open on day {day.day} {item.time_of_day}. "
+                    f"Its hours on {today:%A} are: {hours}."
+                )
     text = " ".join([draft.summary, *(a.description for d in draft.days for a in d.activities)])
     if stated := _PRICE_TEXT.search(text):
         problems.append(f'Remove "{stated[0]}" and every other price from the text.')
@@ -405,7 +408,7 @@ def _timing_problems(days: list[DayPlan], flights: list[FlightOption], start: da
     for day in days:
         today = start + timedelta(days=day.day - 1)
         for part in dict.fromkeys(a.time_of_day for a in day.activities if a.kind == "activity"):
-            begins, ends = (datetime.combine(today, time(hour)) for hour in _TIMES_OF_DAY[part])
+            begins, ends = (datetime.combine(today, time(hour)) for hour in PARTS_OF_DAY[part])
             reason = ""
             if first.is_live and ends <= first.arrives + AFTER_ARRIVAL[first.mode]:
                 reason = f"{first.id} lands at {first.arrives:%Y-%m-%d %H:%M}"
@@ -415,7 +418,7 @@ def _timing_problems(days: list[DayPlan], flights: list[FlightOption], start: da
                 problems.append(f"Remove the activity on day {day.day} {part}, as {reason}.")
         if first.is_live and first.departs.date() < today == first.arrives.date():
             for item in day.activities:
-                ends = datetime.combine(today, time(_TIMES_OF_DAY[item.time_of_day][1]))
+                ends = datetime.combine(today, time(PARTS_OF_DAY[item.time_of_day][1]))
                 # "Arrive in the morning" is wrong if the flight lands in the afternoon.
                 if ends <= first.arrives and (item.place or _ARRIVING.search(item.description)):
                     problems.append(

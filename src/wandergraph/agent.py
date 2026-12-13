@@ -249,7 +249,7 @@ class PlanningSession:
         )
 
     def _choices(self, state: dict) -> list[ChoiceGroup]:
-        return find_choices(state["plan"], self.request, self.toolbox, self.rate)
+        return find_choices(state["plan"], self.request, self.toolbox, self.rate, self.prices)
 
     def _concerns(self, state: dict) -> list[str]:
         plan = state["plan"]
@@ -395,7 +395,10 @@ class PlanningSession:
             else:
                 before, after = previous["plan"].costs.total, state["plan"].costs.total
                 update["notice"] = (
-                    f"Revised. The total was {before:,.2f} and is now {after:,.2f} {self.currency}."
+                    f"Revised. The total is still {after:,.2f} {self.currency}."
+                    if before == after
+                    else f"Revised. The total was {before:,.2f} and is now {after:,.2f} "
+                    f"{self.currency}."
                 )
         return update
 
@@ -445,6 +448,10 @@ class PlanningSession:
 
         update = self._reopened(state, self._pick_request(state, group, choice))
         plan, problems = check_plan(draft, self.request, self.toolbox, self.currency, self.rate)
+        if group.kind == "place" and problems:
+            return {
+                "notice": f"That choice didn't work, so nothing has changed. {' '.join(problems)}"
+            }
         if plan and not choice.rewrites_days:
             plan = self._price(plan)
             return update | {"plan": plan, "plan_draft": draft} | self._budget_status(plan)
@@ -467,6 +474,9 @@ class PlanningSession:
     def _pick_request(self, state: AgentState, group: ChoiceGroup, choice: Choice) -> str:
         """Recorded like any other change, so that later changes keep the choice."""
         plan = state["plan"]
+        if group.kind == "place":
+            current = group.choices[0].option.name
+            return f'{group.title}: use "{choice.option.name}" instead of "{current}".'
         if group.kind == "flight":
             old = plan.flights[group.slot].id
         else:

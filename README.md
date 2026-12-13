@@ -6,8 +6,8 @@ plan shown as valid unless it passes every rule.
 **Status:** it turns a message into a checked day-by-day plan with costs, which a person approves,
 changes or cancels. With a SerpApi key, it uses real flights, hotels, trains and buses for your
 dates, and every ticket, meal and fare price links to its source. Without one, it uses clearly
-labelled **sample data**. You can swap any flight, train, bus or hotel for another one it found.
-Nothing can be booked.
+labelled **sample data**. You can swap any flight, train, bus, hotel, restaurant or sight
+for another one it found. Nothing can be booked.
 
 ## Roadmap
 
@@ -70,8 +70,7 @@ TripRequest -> research agent <-> tools     the LLM picks each tool call
 - **Nothing is made up:** if no price is found, the item is listed and left out of the total, and the
   user has to accept that before approving. If flights or hotels can't be searched, the trip fails
   with the reason.
-- **Times are checked:** no sightseeing before you arrive, after you leave or on a day the place is
-  closed. An overnight journey means one hotel night less.
+- **Times are checked:** no sightseeing before you arrive, after you leave or when the place is closed. An overnight journey means one hotel night less.
 - **The destination can't be swapped:** a hotel must be in the place you asked for. If code can't
   tell, as with regions such as Bali, the user has to accept that before approving.
 - **Saving searches:** flights and hotels are kept for 12 hours, and places and web pages for 30 days,
@@ -87,7 +86,7 @@ Limits:
   more. A quote can be real but cover only part of a place, such as one garden of several.
 - SerpApi is not an official Google service.
 
-## Choosing your own flights and hotels
+## Making the plan your own
 
 Each plan lists the other options found for every leg and stay, with the change in cost. Up to 5 hotels
 are shown per stay, the ones closest in price to the current hotel. Type `pick 9` to switch.
@@ -100,8 +99,14 @@ are shown per stay, the ones closest in price to the current hotel. Type `pick 9
   dates. If that fails, the plan stays as it was.
 - **Going over budget** is allowed for a choice of your own, but has to be accepted before approving.
 
-Restaurants and activities can only be changed in words for now, such as `change add a museum`. If a
-search finds few hotels, the prices offered can be far apart.
+- **Restaurants and sights:** type `swap`, choose a meal or activity, then one of up to 6 other real
+  places. Only places not already in the plan and open at that time of day are offered. Code makes the
+  swap. A new sight may need one web search and one LLM call to find its ticket price.
+
+Anything else can be asked for in words, such as `change make day 3 slower`. If a search finds few
+hotels, the prices offered can be far apart. Swapping a restaurant doesn't change the total, as meals
+are counted at the city's usual price. Distances between places aren't checked, and opening hours are
+this week's hours from Google, so confirm them for your dates.
 
 ## LLM providers
 
@@ -133,7 +138,7 @@ don't enter personal details.
 | `llm.py` | LLM calls: validation, repair, retries and the backup provider |
 | `intake.py`, `grounding.py`, `money.py` | Read and check the request |
 | `agent.py` | LangGraph workflow and its limits |
-| `choices.py` | Other flights and hotels the user can pick |
+| `choices.py` | Other flights, hotels, restaurants and sights the user can pick |
 | `review.py` | Approval rules and concerns |
 | `limits.py` | Usage limit per trip |
 | `tools.py` | Tools the research agent can call |

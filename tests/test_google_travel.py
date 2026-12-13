@@ -329,7 +329,7 @@ def test_closed_places_and_unsourced_prices_are_sent_back(tmp_path, monkeypatch)
     bad = visiting("Singapore Zoo", text="Tickets cost S$20")
     _, llm = priced_plan(tmp_path, monkeypatch, bad, visiting("Merlion Park"), web=WEB)
     problems = " ".join(llm.briefs[1]["problems_to_fix"])
-    assert "Singapore Zoo is closed on Monday, day 2" in problems
+    assert "Singapore Zoo is not open on day 2 afternoon" in problems
     assert "every other price" in problems
 
 

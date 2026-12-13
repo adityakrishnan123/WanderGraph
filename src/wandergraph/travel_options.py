@@ -4,6 +4,7 @@ SampleTravelProvider makes up options. Its prices grow with distance and never c
 tests and evaluations repeatable and free. google_travel.py has the provider with real results.
 """
 
+import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -15,6 +16,9 @@ from wandergraph.places import NEARBY_KM, City, distance_km
 from wandergraph.prices import PricedItem
 
 MORNING = time(8)
+PARTS_OF_DAY = {"morning": (8, 12), "afternoon": (12, 17), "evening": (17, 23)}
+_CLOCK = r"(\d{1,2})(?::(\d\d))?\s*(AM|PM)?"
+_OPENING = re.compile(rf"{_CLOCK}\s*[–-]\s*{_CLOCK}", re.I)
 
 
 class FlightOption(BaseModel):
@@ -69,6 +73,29 @@ class Place(BaseModel):
     def is_always_open(self) -> bool:
         """Streets, parks and viewpoints that never close don't sell entry tickets."""
         return bool(self.hours) and all("24 hours" in hours for hours in self.hours.values())
+
+    def is_open(self, day: date, part: str) -> bool:
+        """False only if the opening hours clearly rule out that part of the day."""
+        text = self.hours.get(f"{day:%A}".lower(), "")
+        if text.casefold().startswith("closed"):
+            return False
+        periods = _OPENING.findall(text)
+        begins, ends = PARTS_OF_DAY[part]
+        return not periods or any(
+            opens < ends and closes > begins for opens, closes in map(_opening_hours, periods)
+        )
+
+
+def _opening_hours(period: tuple[str, ...]) -> tuple[float, float]:
+    """Turn "6–10 PM" into (18, 22), and "7 PM–2 AM" into (19, 26)."""
+    hour, minute, half, end_hour, end_minute, end_half = period
+
+    def clock(hour: str, minute: str, half: str) -> float:
+        return int(hour) % 12 + int(minute or 0) / 60 + (12 if half.upper() == "PM" else 0)
+
+    opens = clock(hour, minute, half or end_half)
+    closes = clock(end_hour, end_minute, end_half)
+    return opens, closes if closes > opens else closes + 24
 
 
 class TravelProvider(Protocol):
