@@ -49,6 +49,9 @@ class HotelOption(BaseModel):
     check_in: date  # the dates this price is for
     check_out: date
     rating: float | None = None  # out of 5
+    reviews: int = 0
+    km_from_centre: float | None = None
+    is_extra: bool = False  # kept as an alternative for the user, not shown to the LLM at first
     is_live: bool = False
     link: str = ""
 

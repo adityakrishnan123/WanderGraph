@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from wandergraph.choices import ChoiceGroup
 from wandergraph.planning import TripPlan, medical_needs
 from wandergraph.schemas import TripRequest
 
@@ -19,7 +20,8 @@ class Approval(StrEnum):
 
 
 class Decision(BaseModel):
-    action: Literal["approve", "change", "cancel"]
+    action: Literal["approve", "pick", "change", "cancel"]
+    choice: str = ""  # key of the option to pick
     feedback: str = ""  # what to change
     accept_concerns: bool = False  # must be true to approve a plan that has concerns
 
@@ -53,7 +55,19 @@ def find_concerns(
     return concerns
 
 
-def check_decision(decision: Decision, concerns: list[str], revisions: int) -> None:
+def check_decision(
+    decision: Decision, concerns: list[str], revisions: int, options: list[ChoiceGroup]
+) -> None:
+    if decision.action == "pick":
+        picked = {c.key: c for group in options for c in group.choices}.get(decision.choice)
+        if picked is None:
+            raise DecisionError("That isn't one of the options.")
+        if picked.in_plan:
+            raise DecisionError("That is already in the plan.")
+        if picked.rewrites_days and revisions >= MAX_REVISIONS:
+            raise DecisionError(
+                "That option needs the days to be rewritten, and no changes are left."
+            )
     if decision.action == "approve" and concerns and not decision.accept_concerns:
         raise DecisionError("This plan has concerns. Accept them to approve it.")
     if decision.action == "change":

@@ -42,6 +42,7 @@ CACHE_HOURS = 12
 WEB_CACHE_HOURS = 30 * 24  # ticket prices and opening hours change slowly
 MAX_SEARCHES_PER_TRIP = 25
 MAX_PLACES = 15
+HOTELS_PER_TIER = 5
 MAX_WEB_RESULTS = 6
 GROUND_ONLY_KM = 150  # closer than this, people go by road or rail
 GROUND_KM = 500  # up to here, trains and buses are worth comparing with flights
@@ -322,7 +323,8 @@ def _read_hotels(data: dict, city: City, check_in: date, check_out: date) -> lis
     for item in data.get("properties", []):
         try:
             place = item["gps_coordinates"]
-            if distance_to(city, place["latitude"], place["longitude"]) > MAX_HOTEL_KM:
+            km = distance_to(city, place["latitude"], place["longitude"])
+            if km > MAX_HOTEL_KM:
                 continue
             if item.get("type") != "hotel" or item["overall_rating"] < MIN_RATING:
                 continue
@@ -335,6 +337,8 @@ def _read_hotels(data: dict, city: City, check_in: date, check_out: date) -> lis
                     check_in=check_in,
                     check_out=check_out,
                     rating=item["overall_rating"],
+                    reviews=item.get("reviews") or 0,
+                    km_from_centre=round(km, 1),
                     is_live=True,
                     link=link,
                 )
@@ -345,16 +349,23 @@ def _read_hotels(data: dict, city: City, check_in: date, check_out: date) -> lis
 
 
 def _choose_hotels(hotels: list[HotelOption]) -> list[HotelOption]:
-    """Keep the cheapest hotel, and the best rated one in each third of the price range."""
+    """Keep the cheapest hotel and the best rated ones in each third of the price range.
+
+    The LLM chooses between the cheapest and the best of each third. The rest are extras.
+    """
     by_price = sorted(hotels, key=lambda h: h.price_usd)
-    chosen = by_price[:1]
+    chosen, extras = by_price[:1], []
     for number, tier in enumerate(("budget", "mid-range", "comfort")):
         third = by_price[number * len(by_price) // 3 : (number + 1) * len(by_price) // 3]
         for hotel in third:
             hotel.tier = tier
-        if third:
-            chosen.append(max(third, key=lambda h: (h.rating, -h.price_usd)))
-    return list({hotel.name: hotel for hotel in chosen}.values())
+        best = sorted(third, key=lambda h: (-h.rating, h.price_usd))[:HOTELS_PER_TIER]
+        chosen += best[:1]
+        extras += best[1:]
+    main = {hotel.name: hotel for hotel in chosen}
+    for hotel in extras:
+        hotel.is_extra = hotel.name not in main
+    return list(({hotel.name: hotel for hotel in extras} | main).values())
 
 
 def _per_person(group_price: float, travelers: int) -> Decimal:

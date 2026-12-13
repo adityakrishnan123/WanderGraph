@@ -25,6 +25,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
 
+from wandergraph.choices import Choice, ChoiceGroup, find_choices, swap
 from wandergraph.live_data import DataUnavailableError, units_per_usd
 from wandergraph.llm import LLMOutputError, LLMUnavailableError, StructuredLLM
 from wandergraph.planning import (
@@ -83,7 +84,7 @@ You write day-by-day trip plans from researched options.
   meals and travel. Put each day's food in estimated_food_usd_per_person.
 - Estimate realistic costs in US dollars per person. Tours, boat trips, museums, parks and
   shows usually charge. Use 0 only for things that are really free, like a beach or a street walk.
-- Never write option ids such as F1 or H1 in the text.
+- Never write option ids such as F1 or H1, or the names of hotels and airlines, in the text.
 - Stay within the budget for the whole group. Choose cheaper options if you need to.
 - Do not state any total cost. It is calculated separately.
 - If changes_requested is given, revise current_plan to make those changes and keep the rest.
@@ -119,6 +120,7 @@ class PlanResult(BaseModel):
     problems: list[str] = []
     approval: Approval | None = None  # None if there is no plan to approve
     concerns: list[str] = []  # must be accepted before the plan can be approved
+    choices: list[ChoiceGroup] = []  # what the user can pick instead
     notice: str = ""  # what happened to the last change request
     revisions_left: int = 0
     notes: list[str] = []
@@ -136,6 +138,7 @@ class AgentState(TypedDict):
     problems: list[str]
     status: PlanStatus | None
     approval: Approval | None
+    locked: dict | None  # flights and stays the user picked, while the days are rewritten
     changes: list[str]  # change requests that are part of the plan
     revisions: int
     previous: dict | None  # the reviewed plan, kept in case a change fails
@@ -212,6 +215,7 @@ class PlanningSession:
             "problems": [],
             "status": None,
             "approval": None,
+            "locked": None,
             "changes": [],
             "revisions": 0,
             "previous": None,
@@ -224,7 +228,8 @@ class PlanningSession:
         state = self._app.get_state(self._config).values
         if state.get("approval") is not Approval.PENDING:
             raise DecisionError("There is no plan waiting for a decision.")
-        check_decision(decision, self._concerns(state), state["revisions"])
+        options = self._choices(state)
+        check_decision(decision, self._concerns(state), state["revisions"], options)
         resume = Command(resume=decision.model_dump())
         return self._result(self._app.invoke(resume, self._config))
 
@@ -235,12 +240,16 @@ class PlanningSession:
             problems=state["problems"],
             approval=state["approval"],
             concerns=self._concerns(state) if state["plan"] else [],
+            choices=self._choices(state) if state["approval"] is Approval.PENDING else [],
             notice=state["notice"],
             revisions_left=MAX_REVISIONS - state["revisions"],
             notes=self.notes,
             steps=self.steps,
             usage=self.usage,
         )
+
+    def _choices(self, state: dict) -> list[ChoiceGroup]:
+        return find_choices(state["plan"], self.request, self.toolbox, self.rate)
 
     def _concerns(self, state: dict) -> list[str]:
         plan = state["plan"]
@@ -268,7 +277,7 @@ class PlanningSession:
         graph.add_conditional_edges("plan", _unless_finished("check"), ["check", "ready", END])
         graph.add_conditional_edges("check", _unless_finished("plan"), ["plan", "ready", END])
         graph.add_edge("ready", "review")
-        graph.add_conditional_edges("review", _after_review, ["plan", END])
+        graph.add_conditional_edges("review", _after_review, ["plan", "ready", END])
         # Pausing saves the state. Only these types may be loaded back from it.
         serializer = JsonPlusSerializer(
             allowed_msgpack_modules=[PlanDraft, TripPlan, PlanStatus, Approval]
@@ -344,11 +353,15 @@ class PlanningSession:
         return {"draft": draft, "plan_attempts": attempt}
 
     def _check(self, state: AgentState) -> dict:
-        plan, problems = check_plan(
-            state["draft"], self.request, self.toolbox, self.currency, self.rate
-        )
+        draft = state["draft"]
+        if state["locked"]:  # the user picked these, so the LLM can't change them
+            draft = PlanDraft.model_validate(draft.model_dump() | state["locked"])
+        plan, problems = check_plan(draft, self.request, self.toolbox, self.currency, self.rate)
         if plan:
             plan = self._price(plan)
+            if state["locked"]:
+                self._step("The new days fit your choice")
+                return {"plan": plan, "plan_draft": draft} | self._budget_status(plan)
         best, best_draft = state["plan"], state["plan_draft"]
         if plan and self.budget and plan.costs.total > self.budget.amount:
             problems = [self._over_budget_message(plan)]
@@ -393,12 +406,20 @@ class PlanningSession:
             return {"approval": Approval.APPROVED}
         if decision.action == "cancel":
             return {"approval": Approval.CANCELLED}
+        if decision.action == "pick":
+            return self._pick(state, decision.choice)
         self._step(f"Changing the plan: {decision.feedback.strip()}")
+        return self._reopened(state, decision.feedback.strip()) | {
+            "revisions": state["revisions"] + 1
+        }
+
+    def _reopened(self, state: AgentState, change: str) -> dict:
+        """Start a new version of the plan, keeping the current one in case it fails."""
         kept = ("plan", "plan_draft", "problems", "status")
         return {
             "previous": {key: state[key] for key in kept},
-            "changes": [*state["changes"], decision.feedback.strip()],
-            "revisions": state["revisions"] + 1,
+            "changes": [*state["changes"], change],
+            "locked": None,
             "plan_attempts": 0,
             "plan": None,
             "plan_draft": None,
@@ -407,6 +428,50 @@ class PlanningSession:
             "approval": None,
             "notice": "",
         }
+
+    def _pick(self, state: AgentState, key: str) -> dict:
+        """Swap in the user's choice. The LLM is only needed if the days no longer fit."""
+        group, choice = next(
+            (group, choice)
+            for group in self._choices(state)
+            for choice in group.choices
+            if choice.key == key
+        )
+        self._step(f"Switching to {choice.option.name}")
+        try:
+            draft = swap(state["plan_draft"], state["plan"], self.toolbox, group, choice)
+        except DataUnavailableError as error:
+            return {"notice": f"That choice didn't work, so nothing has changed. {error}"}
+
+        update = self._reopened(state, self._pick_request(state, group, choice))
+        plan, problems = check_plan(draft, self.request, self.toolbox, self.currency, self.rate)
+        if plan and not choice.rewrites_days:
+            plan = self._price(plan)
+            return update | {"plan": plan, "plan_draft": draft} | self._budget_status(plan)
+        return update | {
+            "revisions": state["revisions"] + 1,
+            "locked": draft.model_dump(include={"flight_ids", "stays"}),
+            "draft": draft,
+            "problems": [*problems, self._new_times(draft)],
+        }
+
+    def _new_times(self, draft: PlanDraft) -> str:
+        legs = [self.toolbox.flights[flight_id] for flight_id in draft.flight_ids]
+        times = "; ".join(
+            f"{leg.origin.name} {leg.departs:%d %b %H:%M} to "
+            f"{leg.destination.name} {leg.arrives:%d %b %H:%M}"
+            for leg in legs
+        )
+        return f"The travel times are now {times}. Move every arrival and departure to match."
+
+    def _pick_request(self, state: AgentState, group: ChoiceGroup, choice: Choice) -> str:
+        """Recorded like any other change, so that later changes keep the choice."""
+        plan = state["plan"]
+        if group.kind == "flight":
+            old = plan.flights[group.slot].id
+        else:
+            old = plan.stays[group.slot].hotel.id
+        return f"Use {choice.option.id} instead of {old}. Keep the days that still fit."
 
     # Routing
 
@@ -439,6 +504,15 @@ class PlanningSession:
         if self._budget_is_impossible():
             problems.append("Even the cheapest flights and hotel found cost more than the budget.")
         return {"status": PlanStatus.OVER_BUDGET, "plan": plan, "problems": problems}
+
+    def _budget_status(self, plan: TripPlan) -> dict:
+        """For a plan the user chose, going over budget is their decision, with a warning."""
+        if self.budget and plan.costs.total > self.budget.amount:
+            return {
+                "status": PlanStatus.OVER_BUDGET,
+                "problems": [self._over_budget_message(plan)],
+            }
+        return {"status": PlanStatus.PLANNED, "problems": []}
 
     def _budget_is_impossible(self) -> bool:
         if not self.budget:
@@ -477,7 +551,11 @@ class PlanningSession:
             "trip": {key: value for key, value in self._trip().items() if key != "total_budget"},
             "rooms": rooms_needed(request.travelers),
             "flights": [describe_flight(f) for f in self.toolbox.flights.values()],
-            "hotels": [describe_hotel(h) for h in self.toolbox.hotels.values()],
+            "hotels": [
+                describe_hotel(hotel)
+                for hotel in self.toolbox.hotels.values()
+                if state["changes"] or not hotel.is_extra
+            ],
             "weather": [w.model_dump() for w in self.toolbox.weather.values()],
         }
         if self._budget_is_impossible():
@@ -488,7 +566,8 @@ class PlanningSession:
         if self.toolbox.prices:
             brief |= self._places_brief()
         if state["changes"]:
-            brief["current_plan"] = state["previous"]["plan_draft"].model_dump(mode="json")
+            current = state["previous"]["plan_draft"].model_dump(mode="json")
+            brief["current_plan"] = current | (state["locked"] or {})
             brief["changes_requested"] = state["changes"]
         if state["problems"]:
             brief["your_last_draft"] = state["draft"].model_dump(mode="json")
@@ -520,7 +599,7 @@ class PlanningSession:
         costs = plan.costs
         return (
             f"Over budget by {usd(costs.total - self.budget.amount)} for the group "
-            f"(flights {usd(costs.flights)}, hotels {usd(costs.hotels)}, food {usd(costs.food)}, "
+            f"(travel {usd(costs.flights)}, hotels {usd(costs.hotels)}, food {usd(costs.food)}, "
             f"activities {usd(costs.activities)})."
         )
 
@@ -557,7 +636,9 @@ def _unless_finished(next_node: str) -> Callable[[AgentState], str]:
 
 
 def _after_review(state: AgentState) -> str:
-    return END if state["approval"] else "plan"
+    if state["approval"] in (Approval.APPROVED, Approval.CANCELLED):
+        return END
+    return "ready" if state["status"] else "plan"
 
 
 def _same_plan(one: PlanDraft, other: PlanDraft) -> bool:

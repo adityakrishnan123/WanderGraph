@@ -6,7 +6,8 @@ plan shown as valid unless it passes every rule.
 **Status:** it turns a message into a checked day-by-day plan with costs, which a person approves,
 changes or cancels. With a SerpApi key, it uses real flights, hotels, trains and buses for your
 dates, and every ticket, meal and fare price links to its source. Without one, it uses clearly
-labelled **sample data**. Nothing can be booked.
+labelled **sample data**. You can swap any flight, train, bus or hotel for another one it found.
+Nothing can be booked.
 
 ## Roadmap
 
@@ -86,6 +87,22 @@ Limits:
   more. A quote can be real but cover only part of a place, such as one garden of several.
 - SerpApi is not an official Google service.
 
+## Choosing your own flights and hotels
+
+Each plan lists the other options found for every leg and stay, with the change in cost. Up to 5 hotels
+are shown per stay, the ones closest in price to the current hotel. Type `pick 9` to switch.
+
+- **Hotels** are swapped by code at once. No LLM call, no search, and the days stay the same.
+- **Flights, trains and buses** at similar times are swapped the same way. If the times differ more,
+  the LLM rewrites the days, which uses one of the 3 changes. Code locks the user's choice, so the LLM
+  can't replace it.
+- **A different arrival day** means different hotel nights, so the hotel is priced again for the new
+  dates. If that fails, the plan stays as it was.
+- **Going over budget** is allowed for a choice of your own, but has to be accepted before approving.
+
+Restaurants and activities can only be changed in words for now, such as `change add a museum`. If a
+search finds few hotels, the prices offered can be far apart.
+
 ## LLM providers
 
 Gemini (`gemini-3.5-flash-lite`) is the default. If a Groq key is also set, Groq takes over for the
@@ -116,6 +133,7 @@ don't enter personal details.
 | `llm.py` | LLM calls: validation, repair, retries and the backup provider |
 | `intake.py`, `grounding.py`, `money.py` | Read and check the request |
 | `agent.py` | LangGraph workflow and its limits |
+| `choices.py` | Other flights and hotels the user can pick |
 | `review.py` | Approval rules and concerns |
 | `limits.py` | Usage limit per trip |
 | `tools.py` | Tools the research agent can call |

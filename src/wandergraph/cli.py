@@ -7,6 +7,7 @@ from datetime import date, timedelta
 from pydantic import ValidationError
 
 from wandergraph.agent import AgentLLM, PlanningSession, PlanResult, PlanStatus
+from wandergraph.choices import Choice
 from wandergraph.config import Settings, get_settings
 from wandergraph.google_travel import SerpApiProvider, last_day_on_sale
 from wandergraph.intake import MessageTooLongError, run_intake
@@ -17,7 +18,7 @@ from wandergraph.planning import Activity
 from wandergraph.prices import MAX_SOURCES_SHOWN, PricedItem
 from wandergraph.review import Approval, Decision, DecisionError
 from wandergraph.schemas import IntakeResult, IntakeStatus, TripRequest
-from wandergraph.travel_options import FlightOption, SampleTravelProvider
+from wandergraph.travel_options import FlightOption, HotelOption, SampleTravelProvider
 
 MAX_ROUNDS = 3
 
@@ -170,12 +171,17 @@ def _plan(request: TripRequest, llm: AgentLLM, settings: Settings) -> int:
 
 def _ask_decision(result: PlanResult) -> Decision:
     """Ask until the answer is clear. Nothing counts as approval except typing it."""
+    keys = [choice.key for group in result.choices for choice in group.choices]
     while True:
-        answer = input(f"\napprove, change ({result.revisions_left} left) or cancel? ").strip()
+        pick = f"pick 1-{len(keys)}, " if keys else ""
+        question = f"\napprove, {pick}change ({result.revisions_left} left) or cancel? "
+        answer = input(question).strip()
         action, _, rest = answer.partition(" ")
         action = action.lower()
         if action == "change":
             return Decision(action="change", feedback=rest or input("What should change? "))
+        if action == "pick" and rest.isdecimal() and 1 <= int(rest) <= len(keys):
+            return Decision(action="pick", choice=keys[int(rest) - 1])
         if action == "cancel" and not rest:
             return Decision(action="cancel")
         if action == "approve" and not rest:
@@ -185,7 +191,8 @@ def _ask_decision(result: PlanResult) -> Decision:
             if input("Type yes to approve anyway: ").strip().lower() == "yes":
                 return Decision(action="approve", accept_concerns=True)
             continue
-        print("Please type approve, cancel, or change followed by what to change.")
+        picking = "pick and a number, " if keys else ""
+        print(f"Please type approve, cancel, {picking}or change followed by what to change.")
 
 
 def format_result(result: PlanResult) -> str:
@@ -228,9 +235,71 @@ def format_result(result: PlanResult) -> str:
     options = [*plan.flights, *(stay.hotel for stay in plan.stays)]
     if links := dict.fromkeys(option.link for option in options if option.link):
         lines += ["", "SEE THESE ON GOOGLE", *_bullets(links)]
+    if result.choices:
+        lines += _describe_choices(result)
     if result.notice:
         lines += ["", result.notice]
     return "\n".join(lines)
+
+
+def _describe_choices(result: PlanResult) -> list[str]:
+    plan, number = result.plan, 0
+    lines = [
+        "",
+        "YOUR OPTIONS (* is in your plan, + and - show the change in travel and hotel cost)",
+    ]
+    for group in result.choices:
+        if group.kind == "flight":
+            leg = plan.flights[group.slot]
+            title = f"Travel, {leg.origin.name} to {leg.destination.name}, {leg.departs:%d %b}"
+        else:
+            stay = plan.stays[group.slot]
+            title = f"Hotel in {stay.hotel.city.name}, {stay.check_in:%d %b} to "
+            title += f"{stay.check_out:%d %b}"
+        lines += ["", title]
+        for choice in group.choices:
+            number += 1
+            lines.append(
+                f"{'*' if choice.in_plan else ' '} {number:>2}. {_describe_option(choice)}"
+            )
+            lines.append(f"       {_describe_effect(choice, plan.costs.currency)}")
+    return lines
+
+
+def _describe_option(choice: Choice) -> str:
+    option = choice.option
+    if isinstance(option, HotelOption):
+        details = [option.name]
+        if option.rating:
+            reviews = f" from {option.reviews:,} reviews" if option.reviews else ""
+            details.append(f"rated {option.rating}{reviews}")
+        if option.km_from_centre is not None:
+            details.append(f"{option.km_from_centre} km from the centre")
+        return ", ".join(details)
+    days = (option.arrives.date() - option.departs.date()).days
+    later = f" (+{days} day)" if days else ""
+    stops = {0: "direct", 1: "1 stop"}.get(option.stops, f"{option.stops} stops")
+    times = f"{option.departs:%H:%M} to {option.arrives:%H:%M}{later}, " if option.is_live else ""
+    return f"{option.name}, {times}{stops}"
+
+
+def _describe_effect(choice: Choice, currency: str) -> str:
+    option = choice.option
+    if isinstance(option, HotelOption):
+        price = f"{option.price_usd} USD a night"
+    else:
+        price = f"{option.price_usd} USD per person" if option.price_known else "no price found"
+    if choice.in_plan:
+        return price
+    parts = [price]
+    if choice.cost_change is not None:
+        about = "about " if choice.changes_nights else ""
+        parts.append(f"{about}{choice.cost_change:+,.0f} {currency}")
+    if choice.changes_nights:
+        parts.append("changes your hotel nights")
+    if choice.rewrites_days:
+        parts.append("uses 1 change to rewrite your days")
+    return ", ".join(parts)
 
 
 def _describe_flight(flight: FlightOption) -> list[str]:

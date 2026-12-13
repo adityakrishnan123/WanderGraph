@@ -30,6 +30,7 @@ _ANY_HOUR = timedelta(hours=1)
 AFTER_ARRIVAL = {"flight": timedelta(hours=2), "transit": _ANY_HOUR, "road": _ANY_HOUR}
 BEFORE_LEAVING = {"flight": timedelta(hours=3), "transit": _ANY_HOUR, "road": _ANY_HOUR}
 MIN_STOP = BEFORE_LEAVING
+_ARRIVING = re.compile(r"\barriv|\bcheck(ing)?[ -]?in|\bhotel\b|\bland(s|ing)?\b", re.I)
 _TIMES_OF_DAY = {"morning": (8, 12), "afternoon": (12, 17), "evening": (17, 23)}
 
 # Getting these wrong can hurt someone, unlike an ordinary food preference.
@@ -118,16 +119,16 @@ def check_plan(
         return None, problems
 
     flights = [toolbox.flights[flight_id] for flight_id in draft.flight_ids]
-    route_problems = _route_problems(flights, request, toolbox)
+    wrong_route = route_problems(flights, request, toolbox)
     live = toolbox.prices is not None
-    problems = route_problems + _day_problems(draft.days, request, live)
+    problems = wrong_route + _day_problems(draft.days, request, live)
     if live:
         problems += _place_problems(draft, toolbox)
     problems += _safety_problems(draft, request)
     stays = []
-    if not route_problems:  # dates only make sense on a sound route
-        stays = _dated_stays(draft.stays, flights, toolbox)
-        problems += _stay_problems(stays, flights, request)
+    if not wrong_route:  # dates only make sense on a sound route
+        stays = dated_stays(draft.stays, flights, toolbox)
+        problems += stay_problems(stays, flights, request)
         problems += _timing_problems(draft.days, flights, toolbox.start)
     if problems:
         return None, problems
@@ -286,7 +287,7 @@ def _unknown_ids(draft: PlanDraft, toolbox: Toolbox) -> list[str]:
     return [f"These ids don't exist: {', '.join(unknown)}."] if unknown else []
 
 
-def _route_problems(
+def route_problems(
     flights: list[FlightOption], request: TripRequest, toolbox: Toolbox
 ) -> list[str]:
     if not flights:
@@ -316,7 +317,7 @@ def _route_problems(
     return problems
 
 
-def _dated_stays(
+def dated_stays(
     choices: list[StayChoice], flights: list[FlightOption], toolbox: Toolbox
 ) -> list[Stay]:
     """Give each stay its dates, starting from the day the first flight arrives."""
@@ -331,7 +332,7 @@ def _dated_stays(
     return stays
 
 
-def _stay_problems(
+def stay_problems(
     stays: list[Stay], flights: list[FlightOption], request: TripRequest
 ) -> list[str]:
     # Between two flights, the traveller needs a bed from the arrival day to the departure day.
@@ -412,6 +413,15 @@ def _timing_problems(days: list[DayPlan], flights: list[FlightOption], start: da
                 reason = f"{last.id} leaves at {last.departs:%Y-%m-%d %H:%M}"
             if reason:
                 problems.append(f"Remove the activity on day {day.day} {part}, as {reason}.")
+        if first.is_live and first.departs.date() < today == first.arrives.date():
+            for item in day.activities:
+                ends = datetime.combine(today, time(_TIMES_OF_DAY[item.time_of_day][1]))
+                # "Arrive in the morning" is wrong if the flight lands in the afternoon.
+                if ends <= first.arrives and (item.place or _ARRIVING.search(item.description)):
+                    problems.append(
+                        f'Day {day.day} {item.time_of_day}, "{item.description}" is too early, '
+                        f"as {first.id} arrives at {first.arrives:%H:%M}."
+                    )
     return problems
 
 

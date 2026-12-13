@@ -264,11 +264,31 @@ class Toolbox:
         found = self._provider.hotels(city, args.check_in, args.check_out, self._request.travelers)
         if not found:
             raise ToolError(f"No hotels found in {city.label}. Try a larger city nearby.")
-        for hotel in found:
+        self._keep_hotels(found, destination)
+        return {"options": [describe_hotel(hotel) for hotel in found if not hotel.is_extra]}
+
+    def _keep_hotels(self, found: list[HotelOption], destination: str) -> None:
+        for hotel in sorted(found, key=lambda h: h.is_extra):
             hotel.id = f"H{len(self.hotels) + 1}"
             hotel.destination = destination
             self.hotels[hotel.id] = hotel
-        return {"options": [describe_hotel(hotel) for hotel in found]}
+
+    def hotel_on_other_dates(
+        self, hotel: HotelOption, check_in: date, check_out: date
+    ) -> HotelOption:
+        """The same hotel priced for other dates, or the closest in price if it has no rooms."""
+        found = [
+            other
+            for other in self.hotels.values()
+            if (other.city.id, other.destination) == (hotel.city.id, hotel.destination)
+            and (other.check_in, other.check_out) == (check_in, check_out)
+        ]
+        if not found:
+            found = self._provider.hotels(hotel.city, check_in, check_out, self._request.travelers)
+            self._keep_hotels(found, hotel.destination)
+        if not found:
+            raise DataUnavailableError("No hotels were found for the new dates.")
+        return min(found, key=lambda h: (h.name != hotel.name, abs(h.price_usd - hotel.price_usd)))
 
     def _check_dates(self, *days: date) -> None:
         if any(not self.start <= day <= self.end for day in days):
