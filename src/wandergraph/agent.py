@@ -12,6 +12,7 @@ Every loop has a limit, so a run always ends. No plan is approved without a pers
 """
 
 import json
+import time
 from collections.abc import Callable
 from datetime import date, timedelta
 from decimal import Decimal
@@ -49,6 +50,7 @@ from wandergraph.review import (
 )
 from wandergraph.schemas import LLMUsage, TripRequest
 from wandergraph.tools import Toolbox, describe_flight, describe_hotel
+from wandergraph.tracing import Trace
 from wandergraph.travel_options import TravelProvider
 
 MAX_RESEARCH_TURNS = 8
@@ -168,7 +170,9 @@ class PlanningSession:
         client: httpx.Client,
         today: date | None = None,
         on_step: Callable[[str], None] = lambda step: None,
+        trace: Trace | None = None,
     ):
+        self.trace = trace or Trace()
         self.request = request
         self.llm = llm
         self.client = client
@@ -221,7 +225,9 @@ class PlanningSession:
             "previous": None,
             "notice": "",
         }
-        return self._result(self._app.invoke(start, self._config))
+        result = self._result(self._app.invoke(start, self._config))
+        self.trace.add("plan", status=result.status.value, problems=result.problems)
+        return result
 
     def decide(self, decision: Decision) -> PlanResult:
         """Resume the paused graph with the user's decision."""
@@ -230,6 +236,7 @@ class PlanningSession:
             raise DecisionError("There is no plan waiting for a decision.")
         options = self._choices(state)
         check_decision(decision, self._concerns(state), state["revisions"], options)
+        self.trace.add("decision", action=decision.action)
         resume = Command(resume=decision.model_dump())
         return self._result(self._app.invoke(resume, self._config))
 
@@ -316,7 +323,14 @@ class PlanningSession:
             if number > MAX_CALLS_PER_TURN:
                 result = {"error": "Too many calls at once. Ask again in the next turn."}
             else:
+                started = time.perf_counter()
                 result = self.toolbox.run(name, arguments)
+                self.trace.add(
+                    "tool",
+                    name=name,
+                    seconds=round(time.perf_counter() - started, 2),
+                    error=result.get("error", ""),
+                )
             error = f" -> {result['error']}" if "error" in result else ""
             self._step(f"{name} {arguments}{error}")
             messages.append(
@@ -361,6 +375,7 @@ class PlanningSession:
             plan = self._price(plan)
             if state["locked"]:
                 self._step("The new days fit your choice")
+                self.trace.add("draft", problems=[])
                 return {"plan": plan, "plan_draft": draft} | self._budget_status(plan)
         best, best_draft = state["plan"], state["plan_draft"]
         if plan and self.budget and plan.costs.total > self.budget.amount:
@@ -370,6 +385,7 @@ class PlanningSession:
 
         if not problems:
             self._step("The plan passed every check")
+            self.trace.add("draft", problems=[])
             return {
                 "plan": plan,
                 "plan_draft": state["draft"],
@@ -378,6 +394,7 @@ class PlanningSession:
             }
 
         self._step(f"Plan rejected: {' '.join(problems)}")
+        self.trace.add("draft", problems=problems)
         out_of_attempts = state["plan_attempts"] >= MAX_PLAN_ATTEMPTS
         update = {"plan": best, "plan_draft": best_draft, "problems": problems}
         if out_of_attempts or (plan and self._budget_is_impossible()):

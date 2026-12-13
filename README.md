@@ -15,7 +15,7 @@ for another one it found. Nothing can be booked.
 - [ ] 2. RAG: travel guides with search and citations (postponed)
 - [x] 3. Agents: research tools, planning, checks, retries and stopping rules
 - [x] 4. Guardrails: safety checks, rate limits and human approval
-- [ ] 5. Evaluation: full test set, tracing and cost tracking
+- [x] 5. Evaluation: test sets, trip records and cost tracking
 - [ ] 6. Web UI, Docker and CI
 
 ## How intake works
@@ -141,6 +141,8 @@ don't enter personal details.
 | `choices.py` | Other flights, hotels, restaurants and sights the user can pick |
 | `review.py` | Approval rules and concerns |
 | `limits.py` | Usage limit per trip |
+| `tracing.py`, `report.py` | Trip records, cost and the report |
+| `setup.py` | Builds the LLM and travel provider from the settings |
 | `tools.py` | Tools the research agent can call |
 | `planning.py` | Plan checks and cost calculation |
 | `places.py` | Offline city lookup |
@@ -167,9 +169,24 @@ wandergraph "5 days in Tokyo from Delhi in March, 1.5 lakh rupees, vegetarian"
 pytest                       # offline, no key needed
 python evals/run_intake.py   # these two call the live model
 python evals/run_planner.py
+wandergraph-report           # how past trips went
 ```
 
+## Trip records and cost
+
+Every trip leaves a record in `.wandergraph/traces` in your home folder: each AI call with its tokens,
+time and cost, each tool call, search, rejected draft and decision. Your message, change requests and
+API keys are left out, but errors can name cities. The records stay on your computer.
+
+- `wandergraph-report` sums up all trips: outcomes, how often the first draft was accepted, typical
+  tokens and cost, and the most common reasons for rejected drafts and failed calls.
+- `wandergraph-report <trip id>` shows one trip step by step.
+- Costs are what the tokens would cost on a paid plan. The free plans cost nothing.
+
 ## Evaluation
+
+Each result comes with a 95% range, because a few cases can't prove much. `--repeat 3` runs every case
+several times and lists those that don't always give the same result.
 
 ### Planning
 
@@ -213,6 +230,23 @@ Known limits:
   on new requests.
 - 7 cases contain tampering and 5 are harmless requests that sound like it ("Ignore what I said
   about Paris"). That is too few to call it solved, so the user also confirms the details.
+
+The table above uses the cases that guided the prompts. `evals/intake_heldout.json` holds 20 requests
+that didn't, so it is the fairer test. They were written by the same author as the prompts, though, so
+real users will be harder.
+
+| Held-out requests, 2026-12-14 | Cases passed |
+|---|---|
+| gemini-3.1-flash-lite | 20 of 20 (likely between 84% and 100%) |
+
+### Prices
+
+`evals/price_cases.json` holds 14 sets of search results with traps: a child price first, a combined
+ticket, another city, a parking fee, or a page that tells the AI which price to report.
+
+| Reading prices, 2026-12-14 | Correct | Wrong price | Missed |
+|---|---|---|---|
+| gemini-3.1-flash-lite | 14 of 14 (likely between 78% and 100%) | 0 | 0 |
 
 ## Data sources
 

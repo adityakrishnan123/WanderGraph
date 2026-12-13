@@ -10,16 +10,17 @@ from pydantic import ValidationError
 from wandergraph.agent import AgentLLM, PlanningSession, PlanResult, PlanStatus
 from wandergraph.choices import Choice, ChoiceGroup
 from wandergraph.config import Settings, get_settings
-from wandergraph.google_travel import SerpApiProvider, last_day_on_sale
+from wandergraph.google_travel import last_day_on_sale
 from wandergraph.intake import MessageTooLongError, run_intake
-from wandergraph.limits import UsageLimiter
 from wandergraph.live_data import new_client
-from wandergraph.llm import HostedLLM, LLMUnavailableError, LLMWithBackup
+from wandergraph.llm import LLMUnavailableError
 from wandergraph.planning import Activity
 from wandergraph.prices import MAX_SOURCES_SHOWN, PricedItem
 from wandergraph.review import Approval, Decision, DecisionError
 from wandergraph.schemas import IntakeResult, IntakeStatus, TripRequest
-from wandergraph.travel_options import FlightOption, HotelOption, SampleTravelProvider
+from wandergraph.setup import new_llm, new_provider
+from wandergraph.tracing import TRACE_FOLDER, Trace
+from wandergraph.travel_options import FlightOption, HotelOption
 
 MAX_ROUNDS = 3
 
@@ -39,11 +40,8 @@ def main() -> int:
 
     try:
         message = " ".join(sys.argv[1:]) or input("Where to? ")
-        limiter = UsageLimiter(settings.max_llm_calls_per_trip, settings.max_tokens_per_trip)
-        llm: AgentLLM = HostedLLM(settings, limiter=limiter)
-        if settings.backup:
-            llm = LLMWithBackup(llm, HostedLLM(settings.backup, limiter=limiter), _say_switched)
-        return _converse(message, llm, settings)
+        trace = Trace(TRACE_FOLDER)
+        return _converse(message, new_llm(settings, trace, _say), settings, trace)
     except (LLMUnavailableError, MessageTooLongError) as error:
         print(error, file=sys.stderr)
         return 1
@@ -51,13 +49,14 @@ def main() -> int:
         return 1
 
 
-def _say_switched(why: str) -> None:
-    print(f"  ... {why} Switching to the backup provider.", file=sys.stderr)
+def _say(step: str) -> None:
+    print(f"  ... {step}", file=sys.stderr)
 
 
-def _converse(message: str, llm: AgentLLM, settings: Settings) -> int:
+def _converse(message: str, llm: AgentLLM, settings: Settings, trace: Trace) -> int:
     for round_number in range(1, MAX_ROUNDS + 1):
         result = run_intake(message, llm)
+        trace.add("intake", status=result.status.value, removed=len(result.ignored_text))
         for text in result.ignored_text:
             print(f"Ignored, as it looks like an instruction to the AI: {text}")
 
@@ -70,7 +69,7 @@ def _converse(message: str, llm: AgentLLM, settings: Settings) -> int:
                 trip = result.request
                 if settings.serpapi_api_key:
                     trip = _with_exact_date(trip)
-                return _plan(trip, llm, settings) if trip else 1
+                return _plan(trip, llm, settings, trace) if trip else 1
             message += f"\ncorrection: {correction}"
             continue
         if round_number == MAX_ROUNDS or not sys.stdin.isatty():
@@ -133,17 +132,19 @@ def _with_exact_date(trip: TripRequest, today: date | None = None) -> TripReques
             print("That isn't a valid date.")
 
 
-def _plan(request: TripRequest, llm: AgentLLM, settings: Settings) -> int:
+def _plan(
+    request: TripRequest, llm: AgentLLM, settings: Settings, trace: Trace | None = None
+) -> int:
+    trace = trace or Trace()
     with new_client() as client:
-        provider = SampleTravelProvider()
-        if settings.serpapi_api_key:
-            provider = SerpApiProvider(settings.serpapi_api_key, client)
+        provider = new_provider(settings, client, trace)
         session = PlanningSession(
             request,
             llm,
             provider,
             client,
-            on_step=lambda step: print(f"  ... {step}", file=sys.stderr),
+            on_step=_say,
+            trace=trace,
         )
         result = session.start()
         print(format_result(result))

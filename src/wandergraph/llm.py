@@ -12,6 +12,7 @@ from pydantic import BaseModel, ValidationError
 from wandergraph.config import Settings
 from wandergraph.limits import UsageLimiter
 from wandergraph.schemas import LLMUsage
+from wandergraph.tracing import Trace, cost_usd
 
 MAX_ATTEMPTS = 2  # the first try, then one repair
 DEFAULT_MAX_TOKENS = 2000
@@ -59,8 +60,10 @@ class HostedLLM:
         settings: Settings,
         client: Any | None = None,
         limiter: UsageLimiter | None = None,
+        trace: Trace | None = None,
     ):
         self._limiter = limiter
+        self._trace = trace or Trace()
         self._provider = settings.provider
         self._model = settings.model
         self._recent_calls: deque[float] = deque(maxlen=self._provider.calls_per_minute)
@@ -134,6 +137,7 @@ class HostedLLM:
             self._limiter.add_call()
         usage.attempts += 1
         started = time.perf_counter()
+        used, problem = LLMUsage(), ""
         try:
             response = self._send(
                 model=self._model,
@@ -143,6 +147,7 @@ class HostedLLM:
                 **options,
             )
         except openai.APIError as error:
+            problem = type(error).__name__
             if rejected := _rejected_output(error):
                 raise rejected from error
             if isinstance(error, openai.RateLimitError):
@@ -155,18 +160,30 @@ class HostedLLM:
             raise LLMUnavailableError(
                 f"{self._provider.name} request failed ({type(error).__name__})"
             ) from error
+        else:
+            if response.usage:
+                used.input_tokens = response.usage.prompt_tokens
+                used.output_tokens = response.usage.completion_tokens
         finally:
-            usage.latency_seconds += time.perf_counter() - started
-
-        if response.usage:
-            used = LLMUsage(
-                input_tokens=response.usage.prompt_tokens,
-                output_tokens=response.usage.completion_tokens,
+            seconds = time.perf_counter() - started
+            usage.latency_seconds += seconds
+            answer = options.get("response_format", {}).get("json_schema", {})
+            self._trace.add(
+                "llm",
+                provider=self._provider.name,
+                model=self._model,
+                purpose=answer.get("name", "choose tools"),
+                input_tokens=used.input_tokens,
+                output_tokens=used.output_tokens,
+                usd=cost_usd(self._model, used.input_tokens, used.output_tokens),
+                seconds=round(seconds, 2),
+                error=problem,
             )
-            usage.input_tokens += used.input_tokens
-            usage.output_tokens += used.output_tokens
-            if self._limiter:
-                self._limiter.add_tokens(used)
+
+        usage.input_tokens += used.input_tokens
+        usage.output_tokens += used.output_tokens
+        if self._limiter:
+            self._limiter.add_tokens(used)
         return response.choices[0].message
 
     def _send(self, **request: Any) -> Any:
@@ -183,6 +200,12 @@ class HostedLLM:
                 wait = _requested_wait(error) or 2**tries
                 if tries == MAX_SENDS or wait > MAX_WAIT_SECONDS:
                     raise
+                self._trace.add(
+                    "retry",
+                    provider=self._provider.name,
+                    error=type(error).__name__,
+                    wait_seconds=round(wait, 1),
+                )
                 time.sleep(wait)
 
     def _keep_to_rate_limit(self) -> None:

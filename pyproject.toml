@@ -22,6 +22,7 @@ dev = ["pytest>=9.2,<10", "ruff>=0.17,<0.18"]
 
 [project.scripts]
 wandergraph = "wandergraph.cli:main"
+wandergraph-report = "wandergraph.report:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/wandergraph"]

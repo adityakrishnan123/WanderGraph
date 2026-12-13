@@ -1,17 +1,20 @@
-"""Score the intake stage against real model output: python evals/run_intake.py [case ids]"""
+"""Score the intake stage against real model output: python evals/run_intake.py [case ids]
+
+intake_cases.json guided the prompts. intake_heldout.json did not, so it is the fairer test:
+python evals/run_intake.py --cases intake_heldout.json --repeat 3
+"""
 
 import json
 import statistics
 import sys
-from datetime import UTC, date, datetime
-from pathlib import Path
+from datetime import date
+
+from scoring import arguments, describe_rate, load, save, unstable
 
 from wandergraph.config import get_settings
 from wandergraph.intake import run_intake
 from wandergraph.llm import HostedLLM, LLMUnavailableError
 from wandergraph.schemas import IntakeResult
-
-HERE = Path(__file__).parent
 
 
 def _fold(value):
@@ -39,14 +42,12 @@ def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     settings = get_settings()
     llm = HostedLLM(settings)
-    suite = json.loads((HERE / "intake_cases.json").read_text(encoding="utf-8"))
+    args = arguments("intake_cases.json")
+    suite, cases = load(args)
     today = date.fromisoformat(suite["today"])
 
     rows = []
-    only = sys.argv[1:]
-    for case in suite["cases"]:
-        if only and case["id"] not in only:
-            continue
+    for case in cases:
         expected = case["expect"]
         if "ask" in expected:
             expected["ask"] = sorted(expected["ask"])
@@ -71,8 +72,12 @@ def main() -> int:
         print(f"{'FAIL ' if wrong else 'ok   '} {case['id']} {wrong or ''}")
 
     scored = [row for row in rows if "usage" in row]
-    summary = {"model": settings.model, "cases": len(rows)}
-    summary["passed"] = sum(row["passed"] for row in rows)
+    passed = sum(row["passed"] for row in rows)
+    summary = {
+        "model": settings.model,
+        "cases": args.cases,
+        "passed": describe_rate(passed, len(rows)),
+    }
     if scored:
         fields = sum(row["fields"] for row in scored)
         summary |= {
@@ -84,15 +89,9 @@ def main() -> int:
             "input_tokens": sum(row["usage"]["input_tokens"] for row in scored),
             "output_tokens": sum(row["usage"]["output_tokens"] for row in scored),
         }
-    print(json.dumps(summary, indent=2))
-
-    out = HERE / "results" / f"intake-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
-    out.parent.mkdir(exist_ok=True)
-    out.write_text(
-        json.dumps({"summary": summary, "cases": rows}, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    return 0 if summary["passed"] == summary["cases"] else 1
+    summary["changed_between_runs"] = unstable(rows)
+    save("intake", summary, rows)
+    return 0 if all(row["passed"] for row in rows) else 1
 
 
 if __name__ == "__main__":

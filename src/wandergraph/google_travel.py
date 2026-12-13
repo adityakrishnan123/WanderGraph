@@ -29,6 +29,7 @@ from wandergraph.places import (
     distance_to,
 )
 from wandergraph.prices import WebResult
+from wandergraph.tracing import Trace
 from wandergraph.travel_options import (
     MORNING,
     FlightOption,
@@ -62,7 +63,14 @@ class SerpApiProvider:
         "Hotel prices are for a room for two, and taxes may be extra.",
     )
 
-    def __init__(self, api_key: SecretStr, client: httpx.Client, cache: Path | None = None):
+    def __init__(
+        self,
+        api_key: SecretStr,
+        client: httpx.Client,
+        cache: Path | None = None,
+        trace: Trace | None = None,
+    ):
+        self._trace = trace or Trace()
         self._key = api_key
         self._client = client
         self._cache = cache or Path.home() / ".wandergraph" / "cache"
@@ -171,7 +179,9 @@ class SerpApiProvider:
         options = TypeAdapter(list[model])
         try:
             if time.time() - file.stat().st_mtime < hours * 3600:
-                return options.validate_json(file.read_bytes())
+                saved = options.validate_json(file.read_bytes())
+                self._trace.add("search", engine=params["engine"], saved=True, error="")
+                return saved
         except (OSError, ValueError):
             pass  # not saved yet, or not readable, so search again
 
@@ -188,6 +198,15 @@ class SerpApiProvider:
         if self._searches >= MAX_SEARCHES_PER_TRIP:
             raise DataUnavailableError("This trip has used all its searches.")
         self._searches += 1
+        problem = "failed"
+        try:
+            data = self._request(params)
+            problem = ""
+            return data
+        finally:
+            self._trace.add("search", engine=params["engine"], saved=False, error=problem)
+
+    def _request(self, params: dict) -> dict:
         options = {"currency": "USD", "hl": "en", "api_key": self._key.get_secret_value()}
         try:
             data = get_json(self._client, SEARCH_URL, params | options, timeout=60)
