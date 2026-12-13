@@ -77,6 +77,14 @@ class LLMUsage(BaseModel):
     output_tokens: int = 0
     latency_seconds: float = 0.0
 
+    def __add__(self, other: "LLMUsage") -> "LLMUsage":
+        return LLMUsage(
+            attempts=self.attempts + other.attempts,
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            latency_seconds=self.latency_seconds + other.latency_seconds,
+        )
+
 
 class IntakeResult(BaseModel):
     status: IntakeStatus

@@ -27,8 +27,11 @@ class FakeClient:
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
+        # A list stands for tool calls, anything else is text.
+        calls = reply if isinstance(reply, list) else None
+        message = SimpleNamespace(content=None if calls else reply, tool_calls=calls)
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=reply))],
+            choices=[SimpleNamespace(message=message)],
             usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
         )
 
@@ -72,3 +75,50 @@ def test_trip_draft_meets_strict_mode_rules():
     schema = TripDraft.model_json_schema()
     assert set(schema["required"]) == set(schema["properties"])
     assert schema["additionalProperties"] is False
+
+
+def rejected(code: str) -> groq.BadRequestError:
+    response = httpx.Response(400, request=httpx.Request("POST", "https://example.com"))
+    body = {"error": {"code": code, "message": "Bad JSON", "failed_generation": "I can't"}}
+    return groq.BadRequestError("bad request", response=response, body=body)
+
+
+def test_output_rejected_by_groq_is_repaired():
+    """Strict mode still lets malformed JSON through sometimes, as an HTTP 400."""
+    client = FakeClient(rejected("json_validate_failed"), '{"name": "Tokyo"}')
+    value, usage = llm(client).complete(City, "system", "user")
+    assert value.name == "Tokyo"
+    assert usage.attempts == 2
+    assert client.requests[1]["messages"][2]["content"] == "I can't"
+
+
+def test_other_bad_requests_are_not_repaired():
+    client = FakeClient(rejected("model_not_found"))
+    with pytest.raises(LLMUnavailableError):
+        llm(client).complete(City, "system", "user")
+
+
+def test_chat_returns_tool_calls():
+    call = SimpleNamespace(
+        id="1", function=SimpleNamespace(name="get_weather", arguments='{"city": "Goa"}')
+    )
+    reply, _ = llm(FakeClient([call])).chat([], [])
+    assert reply["tool_calls"][0]["function"]["name"] == "get_weather"
+
+
+def test_malformed_tool_call_is_retried_once():
+    reply, usage = llm(FakeClient(rejected("tool_use_failed"), "done")).chat([], [])
+    assert (reply, usage.attempts) == ({"role": "assistant", "content": "done"}, 2)
+
+    with pytest.raises(LLMOutputError):
+        llm(FakeClient(rejected("tool_use_failed"), rejected("tool_use_failed"))).chat([], [])
+
+
+def test_rate_limit_says_when_to_retry():
+    response = httpx.Response(
+        429, headers={"retry-after": "90"}, request=httpx.Request("POST", "https://example.com")
+    )
+    error = groq.RateLimitError("org_secret used its tokens", response=response, body=None)
+    with pytest.raises(LLMUnavailableError, match="in 90 seconds") as caught:
+        llm(FakeClient(error)).chat([], [])
+    assert "org_secret" not in str(caught.value)

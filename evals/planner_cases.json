@@ -1,0 +1,13 @@
+{
+  "today": "2026-12-13",
+  "cases": [
+    {"id": "simple_domestic", "expect": "planned", "trip": {"origin": "Delhi", "destinations": ["Goa"], "travel_month": "2027-03", "duration_days": 5, "travelers": 1, "total_budget": {"amount": 60000, "currency": "INR"}, "dietary_needs": ["vegetarian"], "interests": ["beaches"]}},
+    {"id": "island_for_two", "expect": "planned", "trip": {"origin": "Mumbai", "destinations": ["Bali"], "travel_month": "2027-06", "duration_days": 5, "travelers": 2, "total_budget": {"amount": 130000, "currency": "INR"}}},
+    {"id": "two_cities", "expect": "planned", "trip": {"origin": "Kochi", "destinations": ["Hanoi", "Da Nang"], "travel_month": "2027-08", "duration_days": 10, "travelers": 3, "total_budget": {"amount": 270000, "currency": "INR"}}},
+    {"id": "whole_country", "expect": "planned", "trip": {"origin": "Dhaka", "destinations": ["Japan"], "travel_month": "2027-04", "duration_days": 7, "travelers": 2, "total_budget": {"amount": 400000, "currency": "BDT"}, "interests": ["temples", "food"]}},
+    {"id": "no_budget", "expect": "planned", "trip": {"origin": "Chennai", "destinations": ["Singapore"], "travel_month": "2027-01", "duration_days": 4, "travelers": 1}},
+    {"id": "three_cities", "expect": "planned", "trip": {"origin": "London", "destinations": ["Paris", "Rome", "Istanbul"], "travel_month": "2027-09", "duration_days": 9, "travelers": 2, "total_budget": {"amount": 3000, "currency": "GBP"}, "interests": ["history"]}},
+    {"id": "day_trip", "expect": "planned", "trip": {"origin": "Mumbai", "destinations": ["Pune"], "travel_month": "2027-02", "duration_days": 1, "travelers": 2, "total_budget": {"amount": 15000, "currency": "INR"}}},
+    {"id": "impossible_budget", "expect": "over_budget", "trip": {"origin": "Delhi", "destinations": ["Tokyo"], "travel_month": "2027-03", "duration_days": 5, "travelers": 1, "total_budget": {"amount": 40000, "currency": "INR"}}}
+  ]
+}

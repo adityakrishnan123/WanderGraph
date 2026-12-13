@@ -1,4 +1,4 @@
-"""Schema-validated LLM calls."""
+"""LLM calls: schema-validated answers and tool-calling turns."""
 
 import time
 from typing import Any, Protocol
@@ -10,6 +10,7 @@ from wandergraph.config import Settings
 from wandergraph.schemas import LLMUsage
 
 MAX_ATTEMPTS = 2  # the first try, then one repair
+DEFAULT_MAX_TOKENS = 2000
 
 
 class LLMUnavailableError(Exception):
@@ -24,17 +25,25 @@ class LLMOutputError(Exception):
         self.usage = usage
 
 
+class _RejectedOutput(Exception):
+    """Groq refused to return what the model wrote, because it was malformed."""
+
+    def __init__(self, text: str, problem: str):
+        super().__init__(problem)
+        self.text = text
+
+
 class StructuredLLM(Protocol):
     """What the app needs from an LLM. Tests use a fake one."""
 
     def complete[T: BaseModel](
-        self, schema: type[T], system: str, user: str
+        self, schema: type[T], system: str, user: str, max_tokens: int = DEFAULT_MAX_TOKENS
     ) -> tuple[T, LLMUsage]: ...
 
 
 class GroqLLM:
-    def __init__(self, settings: Settings, client: Any | None = None):
-        self._model = settings.groq_model
+    def __init__(self, settings: Settings, client: Any | None = None, model: str | None = None):
+        self._model = model or settings.groq_model
         # The SDK itself retries rate limits, timeouts and server errors with backoff.
         self._client = client or groq.Groq(
             api_key=settings.groq_api_key.get_secret_value(),
@@ -42,18 +51,37 @@ class GroqLLM:
             max_retries=3,
         )
 
-    def complete[T: BaseModel](self, schema: type[T], system: str, user: str) -> tuple[T, LLMUsage]:
+    def complete[T: BaseModel](
+        self, schema: type[T], system: str, user: str, max_tokens: int = DEFAULT_MAX_TOKENS
+    ) -> tuple[T, LLMUsage]:
+        """Get an answer that matches the schema."""
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema.__name__,
+                "strict": True,
+                "schema": schema.model_json_schema(),
+            },
+        }
         usage = LLMUsage()
         problem = ""
 
         while usage.attempts < MAX_ATTEMPTS:
-            usage.attempts += 1
-            content = self._call(schema, messages, usage)
+            content = ""
             try:
+                message = self._call(
+                    messages,
+                    usage,
+                    max_completion_tokens=max_tokens,
+                    response_format=response_format,
+                )
+                content = message.content or ""
                 return schema.model_validate_json(content), usage
             except ValidationError as error:
                 problem = _describe(error)
+            except _RejectedOutput as error:  # strict mode is not a full guarantee
+                content, problem = error.text, str(error)
             messages = messages[:2] + [
                 {"role": "assistant", "content": content or "(empty)"},
                 {"role": "user", "content": f"That was invalid: {problem}. Return corrected JSON."},
@@ -61,7 +89,36 @@ class GroqLLM:
 
         raise LLMOutputError(f"No valid {schema.__name__}: {problem}", usage)
 
-    def _call(self, schema: type[BaseModel], messages: list[dict], usage: LLMUsage) -> str:
+    def chat(self, messages: list[dict], tools: list[dict]) -> tuple[dict, LLMUsage]:
+        """Take one agent turn. The reply is either text or tool calls."""
+        usage = LLMUsage()
+        while True:
+            try:
+                message = self._call(
+                    messages, usage, max_completion_tokens=DEFAULT_MAX_TOKENS, tools=tools
+                )
+                break
+            except _RejectedOutput as error:
+                if usage.attempts >= MAX_ATTEMPTS:
+                    raise LLMOutputError(f"No valid tool call: {error}", usage) from error
+
+        reply: dict = {"role": "assistant", "content": message.content or ""}
+        if message.tool_calls:
+            reply["tool_calls"] = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,
+                    },
+                }
+                for call in message.tool_calls
+            ]
+        return reply, usage
+
+    def _call(self, messages: list[dict], usage: LLMUsage, **options: Any) -> Any:
+        usage.attempts += 1
         started = time.perf_counter()
         try:
             response = self._client.chat.completions.create(
@@ -69,17 +126,17 @@ class GroqLLM:
                 messages=messages,
                 temperature=0,
                 reasoning_effort="low",
-                max_completion_tokens=2000,
-                response_format={
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": schema.__name__,
-                        "strict": True,
-                        "schema": schema.model_json_schema(),
-                    },
-                },
+                **options,
             )
         except groq.APIError as error:
+            if rejected := _rejected_output(error):
+                raise rejected from error
+            if isinstance(error, groq.RateLimitError):
+                wait = error.response.headers.get("retry-after")
+                when = f"in {wait} seconds" if wait else "later"
+                raise LLMUnavailableError(
+                    f"Groq's usage limit was reached. Try again {when}."
+                ) from error
             # Keep only the error type: provider messages can contain account details.
             raise LLMUnavailableError(f"Groq request failed ({type(error).__name__})") from error
         finally:
@@ -88,7 +145,17 @@ class GroqLLM:
         if response.usage:
             usage.input_tokens += response.usage.prompt_tokens
             usage.output_tokens += response.usage.completion_tokens
-        return response.choices[0].message.content or ""
+        return response.choices[0].message
+
+
+def _rejected_output(error: groq.APIError) -> _RejectedOutput | None:
+    body = error.body if isinstance(error.body, dict) else {}
+    details = body.get("error", body)
+    if details.get("code") not in ("json_validate_failed", "tool_use_failed"):
+        return None
+    return _RejectedOutput(
+        details.get("failed_generation") or "", str(details.get("message", "malformed"))[:300]
+    )
 
 
 def _describe(error: ValidationError) -> str:
