@@ -11,16 +11,25 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from wandergraph.places import distance_km, is_in, is_nearby
+from wandergraph.places import City, distance_km, is_in, is_nearby
+from wandergraph.prices import PricedItem, PriceQuestion
 from wandergraph.schemas import TripRequest
 from wandergraph.tools import Toolbox, matches_origin
 from wandergraph.travel_options import FlightOption, HotelOption
 
 MIN_ACTIVITIES_TO_PRICE = 4
+MEALS_PER_DAY = 3
+MAX_TICKET_LOOKUPS = 6  # each one uses a search
+_PRICE_TEXT = re.compile(
+    r"[₹$€£¥฿]\s?\d|\brs\.?\s?\d|\d\s?(usd|inr|sgd|eur|gbp|rupees?|dollars?|euros?|baht|yen)\b",
+    re.I,
+)
 DORM_BED_USD = 10
-MIN_STOP = timedelta(hours=3)
-AFTER_LANDING = timedelta(hours=2)  # to leave the airport and reach the city
-BEFORE_TAKEOFF = timedelta(hours=3)
+# Airports take longer than stations.
+_ANY_HOUR = timedelta(hours=1)
+AFTER_ARRIVAL = {"flight": timedelta(hours=2), "transit": _ANY_HOUR, "road": _ANY_HOUR}
+BEFORE_LEAVING = {"flight": timedelta(hours=3), "transit": _ANY_HOUR, "road": _ANY_HOUR}
+MIN_STOP = BEFORE_LEAVING
 _TIMES_OF_DAY = {"morning": (8, 12), "afternoon": (12, 17), "evening": (17, 23)}
 
 # Getting these wrong can hurt someone, unlike an ordinary food preference.
@@ -36,6 +45,9 @@ class _Strict(BaseModel):
 class Activity(_Strict):
     time_of_day: Literal["morning", "afternoon", "evening"]
     kind: Literal["activity", "meal", "travel"]
+    place: str = Field(
+        description="Exact name of the attraction, tour or restaurant. Empty if there is none."
+    )
     description: str
     estimated_usd_per_person: float
 
@@ -93,6 +105,8 @@ class TripPlan(BaseModel):
     days: list[DayPlan]
     costs: Costs
     warnings: list[str] = []
+    prices: list[PricedItem] = []  # where ticket, meal and fare prices come from
+    unpriced: list[str] = []  # not in the total, as no price was found
 
 
 def check_plan(
@@ -105,7 +119,10 @@ def check_plan(
 
     flights = [toolbox.flights[flight_id] for flight_id in draft.flight_ids]
     route_problems = _route_problems(flights, request, toolbox)
-    problems = route_problems + _day_problems(draft.days, request)
+    live = toolbox.prices is not None
+    problems = route_problems + _day_problems(draft.days, request, live)
+    if live:
+        problems += _place_problems(draft, toolbox)
     problems += _safety_problems(draft, request)
     stays = []
     if not route_problems:  # dates only make sense on a sound route
@@ -125,6 +142,96 @@ def check_plan(
         warnings=_warnings(flights, stays),
     )
     return plan, []
+
+
+def price_questions(plan: TripPlan, toolbox: Toolbox) -> list[PriceQuestion]:
+    """What to look up for this plan: a meal in each city, and a ticket for each attraction."""
+    questions = {}
+    for city in dict.fromkeys(city.name for city in _cities(plan)):
+        label = _meal_label(city)
+        query = f"average price of a meal at an inexpensive restaurant in {city}"
+        questions[label] = PriceQuestion(label=label, query=query, city=city)
+    tickets = {}
+    for day in plan.days:
+        for item in day.activities:
+            if _needs_ticket(item, toolbox):
+                known = toolbox.place(item.place)
+                city = day.city.split(",")[0]
+                tickets[item.place] = PriceQuestion(
+                    label=item.place,
+                    query=f"{item.place} {city} ticket price adult",
+                    city=city,
+                    official_site=known.website if known else "",
+                )
+    return [*questions.values(), *list(tickets.values())[:MAX_TICKET_LOOKUPS]]
+
+
+def apply_prices(
+    plan: TripPlan,
+    found: dict[str, PricedItem],
+    toolbox: Toolbox,
+    travelers: int,
+    rate: Decimal,
+) -> TripPlan:
+    """Replace the LLM's estimates with sourced prices. What has no source isn't counted."""
+    used: dict[str, PricedItem] = {}
+    unpriced: dict[str, None] = {}
+
+    def usd(label: str) -> Decimal:
+        item = found.get(label)
+        if item and item.best:
+            used[label] = item
+            return item.best.usd
+        unpriced[label] = None
+        return Decimal(0)
+
+    for flight in plan.flights:
+        if flight.fare and flight.fare.best:
+            used[flight.fare.label] = flight.fare
+        elif not flight.price_known:
+            unpriced[f"travel from {flight.origin.name} to {flight.destination.name}"] = None
+
+    food = activities = Decimal(0)
+    for day in plan.days:
+        food += usd(_meal_label(_city_on(plan, day.day))) * MEALS_PER_DAY
+        for item in day.activities:
+            if _needs_ticket(item, toolbox):
+                activities += usd(item.place)
+            elif item.kind == "activity" and not item.place and item.estimated_usd_per_person:
+                unpriced[item.description] = None
+
+    def convert(amount: Decimal) -> Decimal:
+        return (amount * travelers * rate).quantize(Decimal("0.01"), ROUND_HALF_UP)
+
+    costs = plan.costs.model_copy(update={"food": convert(food), "activities": convert(activities)})
+    return plan.model_copy(
+        update={"costs": costs, "prices": list(used.values()), "unpriced": list(unpriced)}
+    )
+
+
+def _needs_ticket(item: Activity, toolbox: Toolbox) -> bool:
+    if item.kind != "activity" or not item.place.strip():
+        return False
+    known = toolbox.place(item.place)
+    return not (known and known.is_always_open)
+
+
+def _meal_label(city: str) -> str:
+    return f"Simple restaurant meal in {city}"
+
+
+def _cities(plan: TripPlan) -> list[City]:
+    return [stay.hotel.city for stay in plan.stays] or [plan.flights[0].destination]
+
+
+def _city_on(plan: TripPlan, day: int) -> str:
+    """The city whose hotel is used that day, or the closest one in time."""
+    today = plan.start_date + timedelta(days=day - 1)
+    current = _cities(plan)[0]
+    for stay in plan.stays:
+        if stay.check_in <= today:
+            current = stay.hotel.city
+    return current.name
 
 
 def medical_needs(request: TripRequest) -> list[str]:
@@ -196,7 +303,7 @@ def _route_problems(
     for before, after in pairwise(flights):
         # Made-up and estimated options have no real timetable, so only their days count.
         if before.is_live and after.is_live:
-            too_early = after.departs < before.arrives + MIN_STOP
+            too_early = after.departs < before.arrives + MIN_STOP[after.mode]
         else:
             too_early = after.departs.date() < before.arrives.date()
         if too_early:
@@ -252,7 +359,22 @@ def _stay_problems(
     return problems
 
 
-def _day_problems(days: list[DayPlan], request: TripRequest) -> list[str]:
+def _place_problems(draft: PlanDraft, toolbox: Toolbox) -> list[str]:
+    """Check opening days, and that no price is stated without a source."""
+    problems = []
+    for day in draft.days:
+        weekday = f"{toolbox.start + timedelta(days=day.day - 1):%A}"
+        for item in day.activities:
+            known = toolbox.place(item.place) if item.place else None
+            if known and known.hours.get(weekday.lower(), "").casefold().startswith("closed"):
+                problems.append(f"{known.name} is closed on {weekday}, day {day.day}.")
+    text = " ".join([draft.summary, *(a.description for d in draft.days for a in d.activities)])
+    if stated := _PRICE_TEXT.search(text):
+        problems.append(f'Remove "{stated[0]}" and every other price from the text.')
+    return problems
+
+
+def _day_problems(days: list[DayPlan], request: TripRequest, live: bool = False) -> list[str]:
     problems = []
     if [day.day for day in days] != list(range(1, request.duration_days + 1)):
         problems.append(f"Days must be numbered 1 to {request.duration_days}, once each.")
@@ -264,8 +386,10 @@ def _day_problems(days: list[DayPlan], request: TripRequest) -> list[str]:
         problems.append("Costs can't be negative.")
     # Left alone, the LLM calls everything free, which makes any budget look fine.
     activities = [a for day in days for a in day.activities if a.kind == "activity"]
-    if len(activities) >= MIN_ACTIVITIES_TO_PRICE and not any(
-        a.estimated_usd_per_person for a in activities
+    if (
+        not live
+        and len(activities) >= MIN_ACTIVITIES_TO_PRICE
+        and not any(a.estimated_usd_per_person for a in activities)
     ):
         problems.append(
             "Every activity costs 0. Estimate real prices for tours, boats, museums and tickets."
@@ -282,9 +406,9 @@ def _timing_problems(days: list[DayPlan], flights: list[FlightOption], start: da
         for part in dict.fromkeys(a.time_of_day for a in day.activities if a.kind == "activity"):
             begins, ends = (datetime.combine(today, time(hour)) for hour in _TIMES_OF_DAY[part])
             reason = ""
-            if first.is_live and ends <= first.arrives + AFTER_LANDING:
+            if first.is_live and ends <= first.arrives + AFTER_ARRIVAL[first.mode]:
                 reason = f"{first.id} lands at {first.arrives:%Y-%m-%d %H:%M}"
-            elif last.is_live and begins >= last.departs - BEFORE_TAKEOFF:
+            elif last.is_live and begins >= last.departs - BEFORE_LEAVING[last.mode]:
                 reason = f"{last.id} leaves at {last.departs:%Y-%m-%d %H:%M}"
             if reason:
                 problems.append(f"Remove the activity on day {day.day} {part}, as {reason}.")
@@ -308,7 +432,7 @@ def _warnings(flights: list[FlightOption], stays: list[Stay]) -> list[str]:
     warnings = list(dict.fromkeys(flight.note for flight in flights if flight.note))
     if any(option.is_live for option in (*flights, *(stay.hotel for stay in stays))):
         warnings += [
-            f"Travel from {flight.origin.name} to {flight.destination.name} is only an estimate."
+            f"No timetable was found from {flight.origin.name} to {flight.destination.name}."
             for flight in flights
             if not flight.is_live
         ]
@@ -328,7 +452,7 @@ def _warnings(flights: list[FlightOption], stays: list[Stay]) -> list[str]:
     home = flights[-1]
     if home.is_live and home.arrives.date() > home.departs.date():
         warnings.append(
-            f"You land in {home.destination.name} on {home.arrives:%d %b at %H:%M}, "
+            f"You arrive in {home.destination.name} on {home.arrives:%d %b at %H:%M}, "
             "the day after the trip ends."
         )
     warnings += [

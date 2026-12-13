@@ -4,15 +4,24 @@ Errors are returned to the LLM as data, so it can correct itself. Everything fou
 here, so later stages use the real results instead of the LLM's retelling of them.
 """
 
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from wandergraph.live_data import DataUnavailableError, Weather, typical_weather
 from wandergraph.places import City, distance_km, find_city, is_city_name, is_in, is_nearby
+from wandergraph.prices import PriceFinder, PriceQuestion
 from wandergraph.schemas import TripRequest
-from wandergraph.travel_options import FlightOption, HotelOption, TravelProvider
+from wandergraph.travel_options import (
+    MORNING,
+    FlightOption,
+    HotelOption,
+    Place,
+    TravelProvider,
+)
+
+AFTERNOON = time(15)  # don't leave for home early on the last day
 
 
 def _country_code() -> str:
@@ -30,7 +39,7 @@ class _Arguments(BaseModel):
 
 
 class SearchFlights(_Arguments):
-    """Find one-way travel between two cities on one date. Search each leg separately."""
+    """Find flights, trains and buses between two cities on one date. Search each leg separately."""
 
     from_city: str
     from_country_code: str = _country_code()
@@ -58,8 +67,16 @@ class GetWeather(_Arguments):
 
 class Toolbox:
     def __init__(
-        self, request: TripRequest, provider: TravelProvider, client: httpx.Client, today: date
+        self,
+        request: TripRequest,
+        provider: TravelProvider,
+        client: httpx.Client,
+        today: date,
+        prices: PriceFinder | None = None,
     ):
+        self.prices = prices  # only with real data
+        self.sights: dict[int, list[Place]] = {}  # by city
+        self.restaurants: dict[int, list[Place]] = {}
         self.flights: dict[str, FlightOption] = {}
         self.hotels: dict[str, HotelOption] = {}
         self.weather: dict[int, Weather] = {}
@@ -160,13 +177,66 @@ class Toolbox:
             added.append(city.label)
         return added
 
+    def add_places(self) -> None:
+        """Find real sights and restaurants in every city with a hotel, or near the only stop."""
+        if not self.prices:
+            return
+        cities = {hotel.city.id: hotel.city for hotel in self.hotels.values()}
+        if not cities:
+            cities = {f.destination.id: f.destination for f in self.flights_out()}
+        diet = " ".join(self._request.dietary_needs)
+        for city in cities.values():
+            for found, kind in (
+                (self.sights, "tourist attractions"),
+                (self.restaurants, f"{diet} restaurants".strip()),
+            ):
+                if city.id in found:
+                    continue
+                try:
+                    found[city.id] = self._provider.places(kind, city)
+                except DataUnavailableError:
+                    found[city.id] = []  # the plan is still possible without them
+
+    def place(self, name: str) -> Place | None:
+        for places in (*self.sights.values(), *self.restaurants.values()):
+            for place in places:
+                if place.name.casefold() == name.strip().casefold():
+                    return place
+        return None
+
+    def _add_fares(self, options: list[FlightOption]) -> None:
+        """Trains and buses come without a fare, so look for one with a source."""
+        rides = [option for option in options if option.mode == "transit"]
+        if not rides or not self.prices:
+            return
+        questions = {
+            ride.operator: PriceQuestion(
+                label=f"{ride.operator} from {ride.origin.name} to {ride.destination.name}",
+                query=f"{ride.origin.name} to {ride.destination.name} {ride.operator} ticket price",
+                city=ride.destination.name,
+                official_site=ride.operator_site,
+            )
+            for ride in rides
+        }
+        fares = self.prices.find(list(questions.values()))
+        for ride in rides:
+            ride.fare = fares[questions[ride.operator].label]
+            if ride.fare.best:
+                ride.price_usd, ride.price_known = ride.fare.best.usd, True
+
     def _search_flights(self, args: SearchFlights) -> dict:
         origin = _city(args.from_city, args.from_country_code)
         destination = _city(args.to_city, args.to_country_code)
         self._check_dates(args.travel_date)
+        going_home = matches_origin(destination, self._request.origin)
         found = self._provider.flights(
-            origin, destination, args.travel_date, self._request.travelers
+            origin,
+            destination,
+            args.travel_date,
+            self._request.travelers,
+            AFTERNOON if going_home and args.travel_date == self.end else MORNING,
         )
+        self._add_fares(found)
         if not found:
             raise ToolError(
                 f"No flights from {origin.label} to {destination.label} on {args.travel_date}. "
@@ -233,7 +303,7 @@ def describe_flight(flight: FlightOption) -> dict:
         "arrives": f"{flight.arrives:%Y-%m-%d %H:%M}",
         "stops": flight.stops,
         "hours": flight.hours,
-        "usd_per_person": float(flight.price_usd),
+        "usd_per_person": float(flight.price_usd) if flight.price_known else "not found",
     }
 
 

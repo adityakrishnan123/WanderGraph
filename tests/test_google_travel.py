@@ -15,7 +15,8 @@ from wandergraph.google_travel import MAX_SEARCHES_PER_TRIP, SerpApiProvider
 from wandergraph.live_data import DataUnavailableError
 from wandergraph.places import airports_near, find_city, is_in
 from wandergraph.planning import PlanDraft
-from wandergraph.schemas import TripRequest
+from wandergraph.prices import PriceReadings
+from wandergraph.schemas import LLMUsage, TripRequest
 from wandergraph.tools import Toolbox
 
 TODAY = date(2026, 12, 13)
@@ -54,11 +55,27 @@ HOTELS = [hotel("Cheap", 60), hotel("Middle", 110), hotel("Grand", 250, 4.8)]
 class SerpApi:
     """Answers like SerpApi and counts the searches."""
 
-    def __init__(self, out=(OVERNIGHT, BY_DAY), back=(BACK,), hotels=HOTELS, reply=None):
+    def __init__(
+        self,
+        out=(OVERNIGHT, BY_DAY),
+        back=(BACK,),
+        hotels=HOTELS,
+        reply=None,
+        directions=(),
+        places=(),
+        web=(),
+    ):
         self.out, self.back, self.hotels, self.reply = out, back, hotels, reply
+        self.others = {
+            "google_maps_directions": {"directions": list(directions)},
+            "google_maps": {"local_results": list(places)},
+            "google": {"organic_results": list(web)},
+        }
         self.searches = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "open.er-api.com":
+            return httpx.Response(200, json={"rates": {"INR": 100, "SGD": 1.25}})
         if request.url.host != "serpapi.com":
             return httpx.Response(503)
         params = dict(request.url.params)
@@ -67,6 +84,8 @@ class SerpApi:
             return self.reply
         if params["engine"] == "google_hotels":
             return httpx.Response(200, json={"properties": self.hotels})
+        if params["engine"] in self.others:
+            return httpx.Response(200, json=self.others[params["engine"]])
         found = self.out if params["departure_id"] == "MAA" else self.back
         return httpx.Response(200, json={"best_flights": list(found)})
 
@@ -138,12 +157,54 @@ def test_failures_do_not_reveal_the_key(tmp_path):
     assert "secret-key" not in str(caught.value)
 
 
-def test_short_trips_go_by_road_without_a_search(tmp_path):
-    service = SerpApi()
-    mumbai, pune = find_city("Mumbai", "IN"), find_city("Pune", "IN")
-    (ride,) = provider(service, tmp_path).flights(mumbai, pune, START, 1)
-    assert ride.mode == "road" and not ride.is_live
-    assert service.searches == []
+MUMBAI, PUNE = find_city("Mumbai", "IN"), find_city("Pune", "IN")
+
+
+def ride(title, operator, stop, at, minutes) -> dict:
+    return {
+        "travel_mode": "Transit",
+        "title": title,
+        "duration": minutes * 60,
+        "start_stop": {"name": stop, "time": at},
+        "service_run_by": {"name": operator, "link": f"https://{operator.lower()}.example/"},
+    }
+
+
+def journey(starts, minutes, *rides) -> dict:
+    walk = {"travel_mode": "Walking", "title": "Walk", "duration": 300}
+    return {"start_time": starts, "duration": minutes * 60, "trips": [walk, *rides]}
+
+
+METRO = ride("Line 1", "Metro", "Andheri", "8:05 AM", 20)
+TRAIN = ride("11301 Udyan Express", "Railways", "Dadar", "8:40\u202fAM", 180)
+BUS = ride("Mumbai - Pune", "Zingbus", "Sion", "11:30 PM", 240)
+
+
+def test_trains_and_buses_with_times(tmp_path):
+    service = SerpApi(
+        directions=[
+            journey("8:00\u202fAM", 230, METRO, TRAIN),
+            journey("8:10 AM", 200, TRAIN),  # the same train, reached faster
+            journey("11:00 PM", 300, BUS),
+            journey("5:00 AM", 200, TRAIN),  # already left, so it would be the next day
+            {"duration": 60, "trips": [TRAIN]},  # no start time
+        ]
+    )
+    train, bus = provider(service, tmp_path).flights(MUMBAI, PUNE, START, 1)
+    assert train.name == "Railways, 11301 Udyan Express, from Dadar at 8:40 AM"
+    assert (train.mode, train.operator, train.stops) == ("transit", "Railways", 0)
+    assert train.is_live and not train.price_known
+    assert (bus.departs.isoformat(), bus.arrives.isoformat()) == (
+        "2027-01-10T23:00:00",
+        "2027-01-11T04:00:00",
+    )
+    assert [search["engine"] for search in service.searches] == ["google_maps_directions"]
+
+
+def test_no_timetable_means_no_price(tmp_path):
+    (road,) = provider(SerpApi(), tmp_path).flights(MUMBAI, PUNE, START, 1)
+    assert road.mode == "road" and not road.is_live
+    assert not road.price_known and road.price_usd == 0
 
 
 def test_airports():
@@ -198,6 +259,78 @@ def plan(tmp_path, *drafts, service=None):
     source = provider(service or SerpApi(), tmp_path)
     llm = ScriptedLLM(CALLS, drafts)
     return PlanningSession(trip, llm, source, source._client, TODAY).start(), llm
+
+
+# Plans with sourced prices
+
+OPEN_DAILY = dict.fromkeys(["monday", "tuesday", "wednesday", "thursday"], "8 AM-6 PM")
+ZOO = {"title": "Singapore Zoo", "website": "https://zoo.example/", "operating_hours": OPEN_DAILY}
+PARK = {"title": "Merlion Park", "operating_hours": dict.fromkeys(OPEN_DAILY, "Open 24 hours")}
+WEB = [
+    {"title": "Zoo tickets", "link": "https://zoo.example/t", "snippet": "Adult S$50"},
+    {"title": "Meals in Singapore", "link": "https://meals.example/", "snippet": "S$10 a meal"},
+]
+
+
+class PricingLLM(ScriptedLLM):
+    """Reads one price per item from the same two web results."""
+
+    def complete(self, schema, system, user, max_tokens=0):
+        if schema is not PriceReadings:
+            return super().complete(schema, system, user, max_tokens)
+        prices = []
+        for line in user.splitlines():
+            if line.startswith("ITEM"):
+                number = int(line.split()[1].rstrip(":"))
+                found = (2, 10, "S$10 a meal") if "meal" in line else (1, 50, "Adult S$50")
+                values = dict(zip(("result", "amount", "quote"), found, strict=True))
+                prices.append({"item": number, "currency": "SGD"} | values)
+        return PriceReadings(prices=prices), LLMUsage(attempts=1)
+
+
+def priced_plan(tmp_path, monkeypatch, *drafts, **service):
+    monkeypatch.setattr(f"{__name__}.ScriptedLLM", PricingLLM)
+    return plan(tmp_path, *drafts, service=SerpApi(places=[ZOO, PARK], **service))
+
+
+def visiting(*places, text="See animals") -> PlanDraft:
+    trip = draft().model_dump()
+    for day, place in zip(trip["days"][1:], places, strict=False):
+        day["activities"][0] |= {"kind": "activity", "place": place, "description": text}
+    return PlanDraft.model_validate(trip)
+
+
+def test_totals_use_sourced_prices_and_not_the_estimates(tmp_path, monkeypatch):
+    result, _ = priced_plan(
+        tmp_path, monkeypatch, visiting("Singapore Zoo", "Merlion Park"), web=WEB
+    )
+    assert result.status is PlanStatus.PLANNED
+    # In USD for two people: a ticket is 40 and a meal is 8. The park never closes, so it's free.
+    assert result.plan.costs.activities == 2 * 40
+    assert result.plan.costs.food == 2 * 4 * 3 * 8
+    assert result.plan.unpriced == []
+    text = cli.format_result(result)
+    assert "See animals (Singapore Zoo)" in text
+    assert "50.0 SGD (official, used in the total): https://zoo.example/t" in text
+    assert "10.0 SGD (unofficial, used in the total): https://meals.example/" in text
+    assert "AI estimates" not in text
+
+
+def test_a_missing_price_is_a_concern_and_is_not_guessed(tmp_path, monkeypatch):
+    result, _ = priced_plan(tmp_path, monkeypatch, visiting("Singapore Zoo"))
+    assert result.plan.costs.activities == result.plan.costs.food == 0
+    concern = next(c for c in result.concerns if c.startswith("No price was found"))
+    assert "Singapore Zoo" in concern and "meal" in concern
+
+
+def test_closed_places_and_unsourced_prices_are_sent_back(tmp_path, monkeypatch):
+    closed = ZOO | {"operating_hours": OPEN_DAILY | {"monday": "Closed"}}
+    monkeypatch.setattr(f"{__name__}.ZOO", closed)
+    bad = visiting("Singapore Zoo", text="Tickets cost S$20")
+    _, llm = priced_plan(tmp_path, monkeypatch, bad, visiting("Merlion Park"), web=WEB)
+    problems = " ".join(llm.briefs[1]["problems_to_fix"])
+    assert "Singapore Zoo is closed on Monday, day 2" in problems
+    assert "every other price" in problems
 
 
 def test_an_overnight_flight_needs_one_hotel_night_less(tmp_path):

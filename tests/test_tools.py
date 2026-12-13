@@ -90,7 +90,11 @@ def test_sample_prices_never_change():
 
 def test_everything_free_is_rejected():
     free = Activity(
-        time_of_day="morning", kind="activity", description="Boat", estimated_usd_per_person=0
+        time_of_day="morning",
+        kind="activity",
+        place="",
+        description="Boat",
+        estimated_usd_per_person=0,
     )
     days = [
         DayPlan(day=n, city="Goa", activities=[free, free], estimated_food_usd_per_person=10)

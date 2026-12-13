@@ -1,13 +1,16 @@
 """Real flights and hotels from Google Flights and Google Hotels, through SerpApi.
 
-SerpApi's free plan allows 250 searches a month, so results are kept on disk for a few hours and
+It also finds trains, buses, sights and restaurants on Google Maps, and searches the web.
+
+SerpApi's free plan allows 250 searches a month, so results are kept on disk for a while and
 each trip has a limit. If a search fails, this says so. It never fills in made-up options.
 """
 
 import json
 import time
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from datetime import time as clock
 from decimal import ROUND_HALF_UP, Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -25,14 +28,23 @@ from wandergraph.places import (
     distance_km,
     distance_to,
 )
-from wandergraph.travel_options import FlightOption, HotelOption, ground_transfer
+from wandergraph.prices import WebResult
+from wandergraph.travel_options import (
+    MORNING,
+    FlightOption,
+    HotelOption,
+    Place,
+    ground_transfer,
+)
 
 SEARCH_URL = "https://serpapi.com/search.json"
 CACHE_HOURS = 12
-MAX_SEARCHES_PER_TRIP = 12
+WEB_CACHE_HOURS = 30 * 24  # ticket prices and opening hours change slowly
+MAX_SEARCHES_PER_TRIP = 25
+MAX_PLACES = 15
+MAX_WEB_RESULTS = 6
 GROUND_ONLY_KM = 150  # closer than this, people go by road or rail
-GROUND_FALLBACK_KM = 500
-GROUND_NAME = "Road or rail (estimated price)"
+GROUND_KM = 500  # up to here, trains and buses are worth comparing with flights
 MIN_RATING = 3.5
 MAX_HOTEL_KM = 60  # further than this, Google found another place with the same name
 DAYS_ON_SALE = 330  # airlines sell seats about 11 months ahead
@@ -44,6 +56,8 @@ class SerpApiProvider:
         f"Flights and hotels are real results from Google, checked in the last {CACHE_HOURS} "
         "hours. Prices change, so confirm them before you book.",
         "Fares are separate one-way tickets. A return ticket may be cheaper.",
+        "Train and bus times come from timetables on Google Maps. Check that the service runs on "
+        "your date. Their fares are typical for the route, not for one departure or class.",
         "Hotel prices are for a room for two, and taxes may be extra.",
     )
 
@@ -54,31 +68,81 @@ class SerpApiProvider:
         self._searches = 0
 
     def flights(
+        self,
+        origin: City,
+        destination: City,
+        day: date,
+        travelers: int,
+        after: clock = MORNING,
+    ) -> list[FlightOption]:
+        """Flights, trains and buses on one day. "after" is the earliest start by train or bus."""
+        km = distance_km(origin, destination)
+        ground = self._transit(origin, destination, day, after) if km <= GROUND_KM else []
+        flights = [] if km <= GROUND_ONLY_KM else self._flights(origin, destination, day, travelers)
+        if not ground and not flights and km <= GROUND_KM:
+            ride = ground_transfer(origin, destination, day, "By road (no timetable found)")
+            return [ride.model_copy(update={"price_usd": Decimal(0), "price_known": False})]
+        return flights + ground
+
+    def _flights(
         self, origin: City, destination: City, day: date, travelers: int
     ) -> list[FlightOption]:
-        km = distance_km(origin, destination)
-        if km <= GROUND_ONLY_KM:
-            return [ground_transfer(origin, destination, day, GROUND_NAME)]
-
         leave, arrive = airports_near(origin), airports_near(destination)
-        found: list[FlightOption] = []
-        if leave and arrive:
-            params = {
-                "engine": "google_flights",
-                "departure_id": ",".join(leave),
-                "arrival_id": ",".join(arrive),
-                "outbound_date": day.isoformat(),
-                "type": 2,  # one way
-                "adults": travelers,
-            }
-            found = self._cached(
+        if not leave or not arrive:
+            return []
+        params = {
+            "engine": "google_flights",
+            "departure_id": ",".join(leave),
+            "arrival_id": ",".join(arrive),
+            "outbound_date": day.isoformat(),
+            "type": 2,  # one way
+            "adults": travelers,
+        }
+        return self._cached(
+            FlightOption, params, lambda data: _read_flights(data, origin, destination, travelers)
+        )
+
+    def _transit(
+        self, origin: City, destination: City, day: date, after: clock
+    ) -> list[FlightOption]:
+        # Google takes the time as if the local clock were UTC.
+        moment = int(datetime.combine(day, after, UTC).timestamp())
+        params = {
+            "engine": "google_maps_directions",
+            # Names, as map coordinates often find nothing.
+            "start_addr": f"{origin.name}, {country_name(origin.country_code)}",
+            "end_addr": f"{destination.name}, {country_name(destination.country_code)}",
+            "travel_mode": 3,
+            "time": f"depart_at:{moment}",
+        }
+        try:
+            return self._cached(
                 FlightOption,
                 params,
-                lambda data: _read_flights(data, origin, destination, travelers),
+                lambda data: _read_transit(data, origin, destination, day, after),
             )
-        if not found and km <= GROUND_FALLBACK_KM:
-            return [ground_transfer(origin, destination, day, GROUND_NAME)]
-        return found
+        except DataUnavailableError:
+            return []  # flights may still be found
+
+    def places(self, kind: str, city: City) -> list[Place]:
+        """Real places from Google Maps, such as kind="vegetarian restaurants"."""
+        params = {
+            "engine": "google_maps",
+            "type": "search",
+            "q": f"{kind} in {city.name}, {country_name(city.country_code)}",
+            "ll": f"@{city.latitude},{city.longitude},13z",
+        }
+        for last_try in (False, True):  # this search fails now and then
+            try:
+                return self._cached(Place, params, _read_places, WEB_CACHE_HOURS)
+            except DataUnavailableError:
+                if last_try:
+                    raise
+        return []
+
+    def search_web(self, query: str) -> list[WebResult]:
+        params = {"engine": "google", "q": query}
+        return self._cached(WebResult, params, _read_web, WEB_CACHE_HOURS)
 
     def hotels(
         self, city: City, check_in: date, check_out: date, travelers: int
@@ -95,13 +159,17 @@ class SerpApiProvider:
         )
 
     def _cached[T: BaseModel](
-        self, model: type[T], params: dict, read: Callable[[dict], list[T]]
+        self,
+        model: type[T],
+        params: dict,
+        read: Callable[[dict], list[T]],
+        hours: int = CACHE_HOURS,
     ) -> list[T]:
         name = sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()[:32]
         file = self._cache / f"{name}.json"
         options = TypeAdapter(list[model])
         try:
-            if time.time() - file.stat().st_mtime < CACHE_HOURS * 3600:
+            if time.time() - file.stat().st_mtime < hours * 3600:
                 return options.validate_json(file.read_bytes())
         except (OSError, ValueError):
             pass  # not saved yet, or not readable, so search again
@@ -117,7 +185,7 @@ class SerpApiProvider:
 
     def _search(self, params: dict) -> dict:
         if self._searches >= MAX_SEARCHES_PER_TRIP:
-            raise DataUnavailableError("This trip has used all its flight and hotel searches.")
+            raise DataUnavailableError("This trip has used all its searches.")
         self._searches += 1
         options = {"currency": "USD", "hl": "en", "api_key": self._key.get_secret_value()}
         try:
@@ -170,6 +238,71 @@ def _read_flights(
         except (KeyError, IndexError, TypeError, ValueError):
             continue  # some results have no price
     return _choose_flights(flights)
+
+
+def _read_transit(
+    data: dict, origin: City, destination: City, day: date, after: clock
+) -> list[FlightOption]:
+    link = data.get("search_metadata", {}).get("google_maps_directions_url", "")
+    options: dict[str, FlightOption] = {}
+    for item in data.get("directions", []):
+        try:
+            rides = [trip for trip in item["trips"] if trip["travel_mode"] == "Transit"]
+            starts = datetime.strptime(item["start_time"].replace("\u202f", " "), "%I:%M %p").time()
+            if not rides or starts < after:
+                continue  # an earlier time means the service runs the next day
+            departs = datetime.combine(day, starts)
+            # The rest are local buses and metros to and from the station.
+            main = max(rides, key=lambda ride: ride["duration"])
+            stop = main["start_stop"]
+            operator = main["service_run_by"]
+            boards = stop["time"].replace("\u202f", " ")
+            name = f"{operator['name']}, {main['title']}, from {stop['name']} at {boards}"
+            if name not in options or item["duration"] / 3600 < options[name].hours - 0.1:
+                options[name] = FlightOption(
+                    name=name,
+                    mode="transit",
+                    origin=origin,
+                    destination=destination,
+                    departs=departs,
+                    arrives=departs + timedelta(seconds=item["duration"]),
+                    stops=len(rides) - 1,
+                    hours=round(item["duration"] / 3600, 1),
+                    price_usd=Decimal(0),
+                    price_known=False,  # Google gives no fares. The toolbox looks for one.
+                    is_live=True,
+                    operator=operator["name"],
+                    operator_site=operator.get("link", ""),
+                    link=link,
+                )
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue  # local services may have no timetable
+    return list(options.values())[:3]
+
+
+def _read_places(data: dict) -> list[Place]:
+    places = []
+    for item in data.get("local_results", [])[:MAX_PLACES]:
+        hours = item.get("operating_hours") or {}
+        if "title" in item:
+            places.append(
+                Place(
+                    name=item["title"],
+                    type=item.get("type") or "",
+                    rating=item.get("rating"),
+                    website=item.get("website") or "",
+                    hours={day: str(text).replace("\u202f", " ") for day, text in hours.items()},
+                )
+            )
+    return places
+
+
+def _read_web(data: dict) -> list[WebResult]:
+    return [
+        WebResult(title=item["title"], link=item["link"], snippet=item["snippet"])
+        for item in data.get("organic_results", [])
+        if item.get("title") and item.get("link") and item.get("snippet")
+    ][:MAX_WEB_RESULTS]
 
 
 def _choose_flights(flights: list[FlightOption]) -> list[FlightOption]:

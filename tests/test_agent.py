@@ -73,6 +73,7 @@ def item(kind, description, cost) -> dict:
     return {
         "time_of_day": "morning",
         "kind": kind,
+        "place": "",
         "description": description,
         "estimated_usd_per_person": cost,
     }

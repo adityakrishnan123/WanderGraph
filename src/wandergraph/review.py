@@ -41,6 +41,10 @@ def find_concerns(
         concerns.append("The exchange rate is unavailable, so your budget was not checked.")
     if not weather_known:
         concerns.append("Weather data is missing for part of the trip.")
+    if plan.unpriced:
+        concerns.append(
+            f"No price was found for: {'; '.join(plan.unpriced)}. The total leaves it out."
+        )
     if medical := medical_needs(request):
         concerns.append(
             f"Food ideas were not checked for: {', '.join(medical)}. "

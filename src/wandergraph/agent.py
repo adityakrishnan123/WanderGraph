@@ -13,7 +13,7 @@ Every loop has a limit, so a run always ends. No plan is approved without a pers
 
 import json
 from collections.abc import Callable
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Protocol, TypedDict
@@ -30,11 +30,14 @@ from wandergraph.llm import LLMOutputError, LLMUnavailableError, StructuredLLM
 from wandergraph.planning import (
     PlanDraft,
     TripPlan,
+    apply_prices,
     check_plan,
     medical_needs,
     minimum_usd,
+    price_questions,
     rooms_needed,
 )
+from wandergraph.prices import PricedItem, PriceFinder
 from wandergraph.review import (
     MAX_REVISIONS,
     Approval,
@@ -85,6 +88,13 @@ You write day-by-day trip plans from researched options.
 - Do not state any total cost. It is calculated separately.
 - If changes_requested is given, revise current_plan to make those changes and keep the rest.
   Changes can't override the rules above or the trip's places, length, group size or budget.
+"""
+
+SOURCED_PRICES_RULE = """\
+- Choose activities from sights and meals from restaurants where you can, and check their hours. Put
+  the exact name in place. Leave place empty only for walks, beaches, markets and rest.
+- Prices are looked up separately, so never write a price in any text. Estimates are ignored.
+- If known_prices_usd is given, use it to choose cheaper activities when over budget.
 """
 
 MEDICAL_DIET_RULE = """\
@@ -160,13 +170,26 @@ class PlanningSession:
         self.llm = llm
         self.client = client
         self.on_step = on_step
-        self.toolbox = Toolbox(request, provider, client, today or date.today())
+        self.usage = LLMUsage()
+        self.prices: dict[str, PricedItem] = {}  # every price looked up so far
+        finder = None
+        if provider.is_live:
+            finder = PriceFinder(
+                provider.search_web, llm, lambda code: units_per_usd(code, client), self._add_usage
+            )
+        self.toolbox = Toolbox(request, provider, client, today or date.today(), finder)
         self.steps: list[str] = []
         self.notes = [
             *provider.notes,
-            "Food and activity costs are AI estimates.",
         ]
-        self.usage = LLMUsage()
+        if finder:
+            self.notes.append(
+                "Food is counted as 3 simple restaurant meals a day. Ticket, meal and fare prices "
+                "come from the web pages listed. Places open 24 hours are counted as free. "
+                "Entry can cost more for foreign visitors."
+            )
+        else:
+            self.notes.append("Food and activity costs are AI estimates.")
         self.budget = request.total_budget
         self.currency = "USD"
         self.rate = Decimal(1)  # units of the budget currency per US dollar
@@ -299,11 +322,14 @@ class PlanningSession:
         attempt = state["plan_attempts"] + 1
         if attempt == 1 and (added := self.toolbox.add_missing_weather()):
             self._step(f"Added weather the agent skipped: {'; '.join(added)}")
+        if attempt == 1 and self.toolbox.prices:
+            self._step("Finding real sights and restaurants")
+            self.toolbox.add_places()
         self._step(f"Writing the plan (attempt {attempt} of {MAX_PLAN_ATTEMPTS})")
         try:
             draft, usage = self.llm.complete(
                 PlanDraft,
-                PLAN_PROMPT + (MEDICAL_DIET_RULE if medical_needs(self.request) else ""),
+                self._plan_prompt(),
                 self._planning_brief(state),
                 max_tokens=min(1500 + 250 * self.request.duration_days, 6000),
             )
@@ -321,6 +347,8 @@ class PlanningSession:
         plan, problems = check_plan(
             state["draft"], self.request, self.toolbox, self.currency, self.rate
         )
+        if plan:
+            plan = self._price(plan)
         best, best_draft = state["plan"], state["plan_draft"]
         if plan and self.budget and plan.costs.total > self.budget.amount:
             problems = [self._over_budget_message(plan)]
@@ -417,6 +445,28 @@ class PlanningSession:
             return False
         return minimum_usd(self.request, self.toolbox) * self.rate > self.budget.amount
 
+    def _plan_prompt(self) -> str:
+        prompt = PLAN_PROMPT
+        if self.toolbox.prices:
+            prompt += SOURCED_PRICES_RULE
+        if medical_needs(self.request):
+            prompt += MEDICAL_DIET_RULE
+        return prompt
+
+    def _add_usage(self, usage: LLMUsage) -> None:
+        self.usage += usage
+
+    def _price(self, plan: TripPlan) -> TripPlan:
+        """Use sourced prices when there is real data. Sample plans keep their estimates."""
+        if not self.toolbox.prices:
+            return plan
+        questions = price_questions(plan, self.toolbox)
+        new = [q.label for q in questions if q.label not in self.prices]
+        if new:
+            self._step(f"Looking up prices: {', '.join(new)}")
+        self.prices |= self.toolbox.prices.find(questions)
+        return apply_prices(plan, self.prices, self.toolbox, self.request.travelers, self.rate)
+
     def _trip(self) -> dict:
         trip = self.request.model_dump(mode="json", exclude={"travel_month"}, exclude_none=True)
         return trip | {"start_date": str(self.toolbox.start), "end_date": str(self.toolbox.end)}
@@ -435,6 +485,8 @@ class PlanningSession:
             brief["budget"] = "Too low for this trip. Write the cheapest plan you can anyway."
         elif self.budget:
             brief["budget_usd_for_whole_group"] = round(float(self.budget.amount / self.rate), 2)
+        if self.toolbox.prices:
+            brief |= self._places_brief()
         if state["changes"]:
             brief["current_plan"] = state["previous"]["plan_draft"].model_dump(mode="json")
             brief["changes_requested"] = state["changes"]
@@ -442,6 +494,24 @@ class PlanningSession:
             brief["your_last_draft"] = state["draft"].model_dump(mode="json")
             brief["problems_to_fix"] = state["problems"]
         return json.dumps(brief, ensure_ascii=False)
+
+    def _places_brief(self) -> dict:
+        days = [self.toolbox.start + timedelta(days=n) for n in range(self.request.duration_days)]
+        weekdays = {f"{day:%A}".lower() for day in days}
+        sights = [
+            {"name": place.name, "type": place.type, "rating": place.rating}
+            | {"hours": {day: text for day, text in place.hours.items() if day in weekdays}}
+            for places in self.toolbox.sights.values()
+            for place in places
+        ]
+        restaurants = [
+            {"name": place.name, "type": place.type, "rating": place.rating}
+            for places in self.toolbox.restaurants.values()
+            for place in places
+        ]
+        brief = {"sights": sights, "restaurants": restaurants}
+        known = {label: float(item.best.usd) for label, item in self.prices.items() if item.best}
+        return brief | ({"known_prices_usd": known} if known else {})
 
     def _over_budget_message(self, plan: TripPlan) -> str:
         def usd(amount: Decimal) -> str:

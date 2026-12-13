@@ -12,12 +12,15 @@ from typing import Literal, Protocol
 from pydantic import BaseModel
 
 from wandergraph.places import NEARBY_KM, City, distance_km
+from wandergraph.prices import PricedItem
+
+MORNING = time(8)
 
 
 class FlightOption(BaseModel):
     id: str = ""  # assigned by the toolbox
     name: str
-    mode: Literal["flight", "road"]
+    mode: Literal["flight", "transit", "road"]
     origin: City
     destination: City
     from_airport: str = ""
@@ -28,6 +31,10 @@ class FlightOption(BaseModel):
     hours: float
     price_usd: Decimal  # one way, per person
     is_live: bool = False  # false for made-up or estimated options
+    price_known: bool = True  # if false, price_usd is 0 and the user must be told
+    fare: PricedItem | None = None  # where a train or bus fare comes from
+    operator: str = ""
+    operator_site: str = ""
     link: str = ""
     note: str = ""  # something the user should know
 
@@ -46,12 +53,32 @@ class HotelOption(BaseModel):
     link: str = ""
 
 
+class Place(BaseModel):
+    """A sight or restaurant."""
+
+    name: str
+    type: str = ""
+    rating: float | None = None
+    website: str = ""
+    hours: dict[str, str] = {}  # by weekday, in lower case
+
+    @property
+    def is_always_open(self) -> bool:
+        """Streets, parks and viewpoints that never close don't sell entry tickets."""
+        return bool(self.hours) and all("24 hours" in hours for hours in self.hours.values())
+
+
 class TravelProvider(Protocol):
     is_live: bool
     notes: tuple[str, ...]  # what the user must know about these prices
 
     def flights(
-        self, origin: City, destination: City, day: date, travelers: int
+        self,
+        origin: City,
+        destination: City,
+        day: date,
+        travelers: int,
+        after: time = MORNING,
     ) -> list[FlightOption]: ...
 
     def hotels(
@@ -64,7 +91,12 @@ class SampleTravelProvider:
     notes = ("Flight and hotel prices are sample data, not real offers.",)
 
     def flights(
-        self, origin: City, destination: City, day: date, travelers: int
+        self,
+        origin: City,
+        destination: City,
+        day: date,
+        travelers: int,
+        after: time = MORNING,
     ) -> list[FlightOption]:
         km = distance_km(origin, destination)
         if km <= NEARBY_KM:

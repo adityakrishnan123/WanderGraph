@@ -4,8 +4,9 @@ An AI trip planner whose output is checked by code: real routes, budgets that ad
 plan shown as valid unless it passes every rule.
 
 **Status:** it turns a message into a checked day-by-day plan with costs, which a person approves,
-changes or cancels. With a SerpApi key, flights and hotels are real results from Google for your
-dates. Without one, they are clearly labelled **sample data**. Nothing can be booked.
+changes or cancels. With a SerpApi key, it uses real flights, hotels, trains and buses for your
+dates, and every ticket, meal and fare price links to its source. Without one, it uses clearly
+labelled **sample data**. Nothing can be booked.
 
 ## Roadmap
 
@@ -50,26 +51,40 @@ TripRequest -> research agent <-> tools     the LLM picks each tool call
   options, it says so instead of trying again.
 - **Currency** is converted in code, so the LLM never does budget maths.
 
-## Flights and hotels
+## Real travel data
 
 | | With `SERPAPI_API_KEY` | Without it |
 |---|---|---|
-| Source | Google Flights and Google Hotels, through [SerpApi](https://serpapi.com) | Sample data |
-| Dates | Asks for the exact day you leave | A month is enough |
-| Cost | About 3 searches for a simple trip (250 free a month) | Free |
+| Flights and hotels | Google Flights and Google Hotels, through [SerpApi](https://serpapi.com) | Sample data |
+| Trains and buses (up to 500 km) | Real services and times from Google Maps | Estimated |
+| Sights and restaurants | Real places, with opening hours | Ideas from the LLM |
+| Tickets, meals, train and bus fares | Web pages, official and unofficial, with links | AI estimates |
+| Searches | About 8 to 12 for a simple trip (250 free a month) | None |
 
-- **Nothing is made up:** if a search fails, the trip fails with the reason. It never falls back to
-  sample data.
-- **Times are checked:** no sightseeing before you land or after you leave, and an overnight flight
-  means one hotel night less.
+- **Prices need a source.** The LLM reads search results and points at a price. Code accepts it only
+  if the quote is on that page, the number and currency match, and the page mentions the right city
+  or is the place's own site.
+- **Official and unofficial prices are both shown.** The total uses the official one if there is one,
+  otherwise the middle of the others (the higher of two). Social media is not used.
+- **Nothing is made up:** if no price is found, the item is listed and left out of the total, and the
+  user has to accept that before approving. If flights or hotels can't be searched, the trip fails
+  with the reason.
+- **Times are checked:** no sightseeing before you arrive, after you leave or on a day the place is
+  closed. An overnight journey means one hotel night less.
 - **The destination can't be swapped:** a hotel must be in the place you asked for. If code can't
   tell, as with regions such as Bali, the user has to accept that before approving.
-- **Saving searches:** results are kept for 12 hours in `.wandergraph/cache` in your home folder, and
-  a trip can use at most 12 searches.
+- **Saving searches:** flights and hotels are kept for 12 hours, and places and web pages for 30 days,
+  in `.wandergraph/cache` in your home folder. A trip can use at most 25 searches.
 
-Limits: fares are separate one-way tickets, hotel taxes may be extra, children are priced as adults,
-and SerpApi is not an official Google service. Trains and buses are only estimated, and only for
-places within 150 km or without flights.
+Limits:
+
+- Flights are separate one-way tickets, hotel taxes may be extra, and children are priced as adults.
+- Train and bus fares are typical for the route, not for one departure or class. Timetables may not
+  reflect your exact date.
+- Food is 3 simple restaurant meals a day at the city's usual price, not the menu of each restaurant.
+- Prices are read from search result text, which can be out of date. Visitors from abroad may pay
+  more. A quote can be real but cover only part of a place, such as one garden of several.
+- SerpApi is not an official Google service.
 
 ## LLM providers
 
@@ -93,7 +108,7 @@ don't enter personal details.
 - **Unverified safety claims:** for allergies, a plan that calls food "peanut-free" is rejected.
 - **Limits:** 30 LLM calls and 40,000 tokens per trip, including changes. Both can be changed in
   `.env`. The last call can go slightly over the token limit.
-- **Permissions:** the agents have three read-only search tools. Nothing can book, pay or write files.
+- **Permissions:** the agents can only search. Nothing can book, pay or write files.
 
 | File | Purpose |
 |---|---|
@@ -108,7 +123,8 @@ don't enter personal details.
 | `places.py` | Offline city lookup |
 | `live_data.py` | Weather and exchange rates |
 | `travel_options.py` | Flight and hotel interface, with sample data |
-| `google_travel.py` | Real flights and hotels |
+| `google_travel.py` | Real flights, hotels, trains, buses, places and web search |
+| `prices.py` | Prices with sources, checked against the page |
 
 ## Setup (Windows)
 
@@ -153,8 +169,8 @@ are good.
 
 Known limits:
 
-- Food and activity costs, and facts such as opening hours or free entry, come from the LLM and
-  are not verified.
+- Without a SerpApi key, food and activity costs and opening hours come from the LLM and are not
+  verified. Descriptions of places always come from the LLM.
 - City lookup covers places with about 15,000 people or more, so small towns such as Zermatt are
   planned from a nearby city, with a warning. Two places with one name resolve to the larger.
 
@@ -179,6 +195,6 @@ Known limits:
 
 - City data: [GeoNames](https://www.geonames.org/) (CC BY 4.0), through geonamescache
 - Airports: [OurAirports](https://ourairports.com/data/) (public domain), scheduled flights only
-- Flights and hotels: Google, through [SerpApi](https://serpapi.com)
+- Flights, hotels, timetables, places and web results: Google, through [SerpApi](https://serpapi.com)
 - Weather: [Open-Meteo](https://open-meteo.com/) (CC BY 4.0)
 - Exchange rates: [Rates By Exchange Rate API](https://www.exchangerate-api.com)

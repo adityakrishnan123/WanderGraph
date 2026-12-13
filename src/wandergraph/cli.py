@@ -13,6 +13,8 @@ from wandergraph.intake import MessageTooLongError, run_intake
 from wandergraph.limits import UsageLimiter
 from wandergraph.live_data import new_client
 from wandergraph.llm import HostedLLM, LLMUnavailableError, LLMWithBackup
+from wandergraph.planning import Activity
+from wandergraph.prices import MAX_SOURCES_SHOWN, PricedItem
 from wandergraph.review import Approval, Decision, DecisionError
 from wandergraph.schemas import IntakeResult, IntakeStatus, TripRequest
 from wandergraph.travel_options import FlightOption, SampleTravelProvider
@@ -191,7 +193,7 @@ def format_result(result: PlanResult) -> str:
         return "\n".join(["Sorry, I couldn't plan this trip:", *_bullets(result.problems)])
 
     plan, costs = result.plan, result.plan.costs
-    lines = ["", plan.summary, "", "FLIGHTS"]
+    lines = ["", plan.summary, "", "TRAVEL"]
     for flight in plan.flights:
         lines += _describe_flight(flight)
     if plan.stays:
@@ -206,11 +208,17 @@ def format_result(result: PlanResult) -> str:
     for day in plan.days:
         today = plan.start_date + timedelta(days=day.day - 1)
         lines += ["", f"DAY {day.day} ({today:%a %d %b}): {day.city}"]
-        lines += _bullets(f"{item.time_of_day}: {item.description}" for item in day.activities)
+        lines += _bullets(_describe_activity(item) for item in day.activities)
+
+    if plan.prices:
+        lines += ["", "PRICE SOURCES (per person)"]
+        for item in plan.prices:
+            lines += _describe_sources(item)
 
     lines += ["", f"ESTIMATED COST ({costs.currency}, whole group)"]
     for name in ("flights", "hotels", "food", "activities", "total"):
-        lines.append(f"  {name:<12}{getattr(costs, name):>14,.2f}")
+        label = "travel" if name == "flights" else name
+        lines.append(f"  {label:<12}{getattr(costs, name):>14,.2f}")
 
     if result.status is PlanStatus.OVER_BUDGET:
         lines += ["", "THIS PLAN IS OVER YOUR BUDGET"]
@@ -232,8 +240,27 @@ def _describe_flight(flight: FlightOption) -> list[str]:
             f"  {flight.from_airport} {flight.departs:%d %b %H:%M} to "
             f"{flight.to_airport} {flight.arrives:%d %b %H:%M}"
         )
+    if flight.mode == "transit":
+        lines[-1] = f"  {flight.departs:%d %b %H:%M} to {flight.arrives:%d %b %H:%M}"
+    price = f"{flight.price_usd} USD per person" if flight.price_known else "no price found"
     stops = {0: "direct", 1: "1 stop"}.get(flight.stops, f"{flight.stops} stops")
-    lines.append(f"  {flight.hours} h, {stops}, {flight.price_usd} USD per person")
+    lines.append(f"  {flight.hours} h, {stops}, {price}")
+    return lines
+
+
+def _describe_activity(item: Activity) -> str:
+    named = item.place.casefold() in item.description.casefold()
+    return f"{item.time_of_day}: {item.description}" + ("" if named else f" ({item.place})")
+
+
+def _describe_sources(item: PricedItem) -> list[str]:
+    lines = [f"- {item.label}"]
+    for source in item.sources[:MAX_SOURCES_SHOWN]:
+        kind = "official" if source.official else "unofficial"
+        used = ", used in the total" if source is item.best else ""
+        price = f"{source.amount:,f} {source.currency}" if source.amount else "free"
+        lines.append(f"  {price} ({kind}{used}): {source.link}")
+        lines.append(f'    "{source.quote}"')
     return lines
 
 
