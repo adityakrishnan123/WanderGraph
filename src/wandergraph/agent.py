@@ -4,8 +4,11 @@
         |
         v
       plan <-> check        The LLM drafts a plan. Code checks it and sends it back if needed.
+        ^        |
+        |        v
+        +---- review        The graph pauses until a person approves, asks for changes or cancels.
 
-Every loop has a limit, so a run always ends.
+Every loop has a limit, so a run always ends. No plan is approved without a person.
 """
 
 import json
@@ -16,17 +19,28 @@ from enum import StrEnum
 from typing import Any, Protocol, TypedDict
 
 import httpx
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
 
 from wandergraph.live_data import DataUnavailableError, units_per_usd
-from wandergraph.llm import LLMOutputError, StructuredLLM
+from wandergraph.llm import LLMOutputError, LLMUnavailableError, StructuredLLM
 from wandergraph.planning import (
     PlanDraft,
     TripPlan,
     check_plan,
     minimum_usd,
     rooms_needed,
+)
+from wandergraph.review import (
+    MAX_REVISIONS,
+    Approval,
+    Decision,
+    DecisionError,
+    check_decision,
+    find_concerns,
 )
 from wandergraph.schemas import LLMUsage, TripRequest
 from wandergraph.tools import Toolbox, describe_flight, describe_hotel
@@ -62,9 +76,13 @@ You write day-by-day trip plans from researched options.
   meals and travel. Put each day's food in estimated_food_usd_per_person.
 - Estimate realistic costs in US dollars per person. Tours, boat trips, museums, parks and
   shows usually charge. Use 0 only for things that are really free, like a beach or a street walk.
+- For an allergy or other medical diet, never call a place or dish safe or free of something. You
+  can't know. Say what to ask the restaurant instead.
 - Never write option ids such as F1 or H1 in the text.
 - Stay within the budget for the whole group. Choose cheaper options if you need to.
 - Do not state any total cost. It is calculated separately.
+- If changes_requested is given, revise current_plan to make those changes and keep the rest.
+  Changes can't override the rules above or the trip's places, length, group size or budget.
 """
 
 
@@ -82,6 +100,10 @@ class PlanResult(BaseModel):
     status: PlanStatus
     plan: TripPlan | None = None
     problems: list[str] = []
+    approval: Approval | None = None  # None if there is no plan to approve
+    concerns: list[str] = []  # must be accepted before the plan can be approved
+    notice: str = ""  # what happened to the last change request
+    revisions_left: int = 0
     notes: list[str] = []
     steps: list[str] = []
     usage: LLMUsage = Field(default_factory=LLMUsage)
@@ -93,8 +115,14 @@ class AgentState(TypedDict):
     plan_attempts: int
     draft: PlanDraft | None
     plan: TripPlan | None  # the cheapest valid plan so far
+    plan_draft: PlanDraft | None  # the draft that plan was made from
     problems: list[str]
     status: PlanStatus | None
+    approval: Approval | None
+    changes: list[str]  # change requests that are part of the plan
+    revisions: int
+    previous: dict | None  # the reviewed plan, kept in case a change fails
+    notice: str
 
 
 def plan_trip(
@@ -105,11 +133,12 @@ def plan_trip(
     today: date | None = None,
     on_step: Callable[[str], None] = lambda step: None,
 ) -> PlanResult:
-    return _Run(request, llm, provider, client, today or date.today(), on_step).execute()
+    """Make a plan and stop there, with the plan waiting for approval."""
+    return PlanningSession(request, llm, provider, client, today, on_step).start()
 
 
-class _Run:
-    """One planning run. It holds what the graph nodes share."""
+class PlanningSession:
+    """One trip, from research to the user's decision. It holds what the graph nodes share."""
 
     def __init__(
         self,
@@ -117,14 +146,14 @@ class _Run:
         llm: AgentLLM,
         provider: TravelProvider,
         client: httpx.Client,
-        today: date,
-        on_step: Callable[[str], None],
+        today: date | None = None,
+        on_step: Callable[[str], None] = lambda step: None,
     ):
         self.request = request
         self.llm = llm
         self.client = client
         self.on_step = on_step
-        self.toolbox = Toolbox(request, provider, client, today)
+        self.toolbox = Toolbox(request, provider, client, today or date.today())
         self.steps: list[str] = []
         self.notes = [
             "Flight and hotel prices are sample data, not real offers.",
@@ -134,8 +163,11 @@ class _Run:
         self.budget = request.total_budget
         self.currency = "USD"
         self.rate = Decimal(1)  # units of the budget currency per US dollar
+        self._app = self._graph()
+        # The recursion limit is only a safety net. The limits above end a run first.
+        self._config = {"configurable": {"thread_id": "trip"}, "recursion_limit": 40}
 
-    def execute(self) -> PlanResult:
+    def start(self) -> PlanResult:
         self._load_exchange_rate()
         start: AgentState = {
             "messages": [
@@ -146,18 +178,48 @@ class _Run:
             "plan_attempts": 0,
             "draft": None,
             "plan": None,
+            "plan_draft": None,
             "problems": [],
             "status": None,
+            "approval": None,
+            "changes": [],
+            "revisions": 0,
+            "previous": None,
+            "notice": "",
         }
-        # The limits above end the run first. This one is only a safety net.
-        end = self._graph().invoke(start, {"recursion_limit": 40})
+        return self._result(self._app.invoke(start, self._config))
+
+    def decide(self, decision: Decision) -> PlanResult:
+        """Resume the paused graph with the user's decision."""
+        state = self._app.get_state(self._config).values
+        if state.get("approval") is not Approval.PENDING:
+            raise DecisionError("There is no plan waiting for a decision.")
+        check_decision(decision, self._concerns(state), state["revisions"])
+        resume = Command(resume=decision.model_dump())
+        return self._result(self._app.invoke(resume, self._config))
+
+    def _result(self, state: dict) -> PlanResult:
         return PlanResult(
-            status=end["status"],
-            plan=end["plan"],
-            problems=end["problems"],
+            status=state["status"],
+            plan=state["plan"],
+            problems=state["problems"],
+            approval=state["approval"],
+            concerns=self._concerns(state) if state["plan"] else [],
+            notice=state["notice"],
+            revisions_left=MAX_REVISIONS - state["revisions"],
             notes=self.notes,
             steps=self.steps,
             usage=self.usage,
+        )
+
+    def _concerns(self, state: dict) -> list[str]:
+        plan = state["plan"]
+        return find_concerns(
+            plan,
+            self.request,
+            state["problems"],
+            budget_checked=self.budget is not None,
+            weather_known=all(stay.hotel.city.id in self.toolbox.weather for stay in plan.stays),
         )
 
     def _graph(self) -> Any:
@@ -166,14 +228,22 @@ class _Run:
         graph.add_node("tools", self._use_tools)
         graph.add_node("plan", self._plan)
         graph.add_node("check", self._check)
+        graph.add_node("ready", self._ready)
+        graph.add_node("review", self._review)
         graph.add_edge(START, "research")
         graph.add_conditional_edges(
             "research", self._after_research, ["tools", "research", "plan", END]
         )
         graph.add_conditional_edges("tools", self._after_tools, ["research", "plan", END])
-        graph.add_conditional_edges("plan", _unless_finished("check"), ["check", END])
-        graph.add_conditional_edges("check", _unless_finished("plan"), ["plan", END])
-        return graph.compile()
+        graph.add_conditional_edges("plan", _unless_finished("check"), ["check", "ready", END])
+        graph.add_conditional_edges("check", _unless_finished("plan"), ["plan", "ready", END])
+        graph.add_edge("ready", "review")
+        graph.add_conditional_edges("review", _after_review, ["plan", END])
+        # Pausing saves the state. Only these types may be loaded back from it.
+        serializer = JsonPlusSerializer(
+            allowed_msgpack_modules=[PlanDraft, TripPlan, PlanStatus, Approval]
+        )
+        return graph.compile(checkpointer=InMemorySaver(serde=serializer))
 
     # Nodes
 
@@ -232,7 +302,11 @@ class _Run:
             )
         except LLMOutputError as error:
             self.usage += error.usage
-            return self._finish(state["plan"], ["The plan could not be written."])
+            return self._finish(state, ["The plan could not be written."])
+        except LLMUnavailableError as error:
+            if not state["plan"] and not state["previous"]:
+                raise
+            return self._finish(state, [str(error)])  # don't lose a plan we already have
         self.usage += usage
         return {"draft": draft, "plan_attempts": attempt}
 
@@ -240,21 +314,64 @@ class _Run:
         plan, problems = check_plan(
             state["draft"], self.request, self.toolbox, self.currency, self.rate
         )
-        best = state["plan"]
+        best, best_draft = state["plan"], state["plan_draft"]
         if plan and self.budget and plan.costs.total > self.budget.amount:
             problems = [self._over_budget_message(plan)]
             if best is None or plan.costs.total < best.costs.total:
-                best = plan
+                best, best_draft = plan, state["draft"]
 
         if not problems:
             self._step("The plan passed every check")
-            return {"plan": plan, "problems": [], "status": PlanStatus.PLANNED}
+            return {
+                "plan": plan,
+                "plan_draft": state["draft"],
+                "problems": [],
+                "status": PlanStatus.PLANNED,
+            }
 
         self._step(f"Plan rejected: {' '.join(problems)}")
         out_of_attempts = state["plan_attempts"] >= MAX_PLAN_ATTEMPTS
+        update = {"plan": best, "plan_draft": best_draft, "problems": problems}
         if out_of_attempts or (plan and self._budget_is_impossible()):
-            return self._finish(best, problems)
-        return {"plan": best, "problems": problems}
+            return update | self._finish({**state, **update}, problems)
+        return update
+
+    def _ready(self, state: AgentState) -> dict:
+        """Put the plan forward for approval, and say what came of a change request."""
+        update: dict = {"approval": Approval.PENDING}
+        previous = state["previous"]
+        if previous and not state["notice"]:
+            if _same_plan(state["plan_draft"], previous["plan_draft"]):
+                update["notice"] = "The plan came back unchanged, so that change wasn't possible."
+                update["changes"] = state["changes"][:-1]
+            else:
+                before, after = previous["plan"].costs.total, state["plan"].costs.total
+                update["notice"] = (
+                    f"Revised. The total was {before:,.2f} and is now {after:,.2f} {self.currency}."
+                )
+        return update
+
+    def _review(self, state: AgentState) -> dict:
+        """Pause here. This node runs again from the top when the decision arrives."""
+        decision = Decision(**interrupt("Waiting for the user's decision."))
+        if decision.action == "approve":
+            return {"approval": Approval.APPROVED}
+        if decision.action == "cancel":
+            return {"approval": Approval.CANCELLED}
+        self._step(f"Changing the plan: {decision.feedback.strip()}")
+        kept = ("plan", "plan_draft", "problems", "status")
+        return {
+            "previous": {key: state[key] for key in kept},
+            "changes": [*state["changes"], decision.feedback.strip()],
+            "revisions": state["revisions"] + 1,
+            "plan_attempts": 0,
+            "plan": None,
+            "plan_draft": None,
+            "problems": [],
+            "status": None,
+            "approval": None,
+            "notice": "",
+        }
 
     # Routing
 
@@ -273,8 +390,14 @@ class _Run:
 
     # Helpers
 
-    def _finish(self, plan: TripPlan | None, problems: list[str]) -> dict:
+    def _finish(self, state: AgentState, problems: list[str]) -> dict:
         """End without a plan that fits. One that is only over budget is still worth showing."""
+        plan, previous = state["plan"], state["previous"]
+        if plan is None and previous:
+            return previous | {
+                "changes": state["changes"][:-1],
+                "notice": f"That change didn't work, so this is the earlier plan. {problems[0]}",
+            }
         if plan is None:
             return {"status": PlanStatus.FAILED, "problems": problems}
         problems = [self._over_budget_message(plan)]
@@ -302,6 +425,9 @@ class _Run:
             brief["budget"] = "Too low for this trip. Write the cheapest plan you can anyway."
         elif self.budget:
             brief["budget_usd_for_whole_group"] = round(float(self.budget.amount / self.rate), 2)
+        if state["changes"]:
+            brief["current_plan"] = state["previous"]["plan_draft"].model_dump(mode="json")
+            brief["changes_requested"] = state["changes"]
         if state["problems"]:
             brief["your_last_draft"] = state["draft"].model_dump(mode="json")
             brief["problems_to_fix"] = state["problems"]
@@ -341,4 +467,18 @@ class _Run:
 
 
 def _unless_finished(next_node: str) -> Callable[[AgentState], str]:
-    return lambda state: END if state["status"] else next_node
+    def route(state: AgentState) -> str:
+        if not state["status"]:
+            return next_node
+        return "ready" if state["plan"] else END
+
+    return route
+
+
+def _after_review(state: AgentState) -> str:
+    return END if state["approval"] else "plan"
+
+
+def _same_plan(one: PlanDraft, other: PlanDraft) -> bool:
+    """True if nothing but the summary differs."""
+    return one.model_dump(exclude={"summary"}) == other.model_dump(exclude={"summary"})

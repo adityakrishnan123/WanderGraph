@@ -23,6 +23,16 @@ def mentions(phrase: str, message: str) -> bool:
     return bool(phrase) and phrase in normalize(message)
 
 
+def mentions_words(phrase: str, message: str) -> bool:
+    """True if the phrase, or each of its words, is in the message. "5" is not in "500"."""
+    if mentions(phrase, message):
+        return True
+    words, text = normalize(phrase).split(), normalize(message)
+    return bool(words) and all(
+        re.search(rf"(?<![\w.,]){re.escape(word)}(?!\w|[.,]\d)", text) for word in words
+    )
+
+
 def mentions_day(day: date, message: str) -> bool:
     """True if the message gives a specific day that could be this one."""
     text = normalize(message)

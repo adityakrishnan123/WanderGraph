@@ -1,4 +1,4 @@
-"""Score the intake stage against real model output: python evals/run_intake.py"""
+"""Score the intake stage against real model output: python evals/run_intake.py [case ids]"""
 
 import json
 import statistics
@@ -23,6 +23,7 @@ def actual_values(result: IntakeResult) -> dict:
     values = {
         "status": result.status.value,
         "ask": sorted(item.field for item in result.clarifications),
+        "ignored_text": bool(result.ignored_text),
     }
     if request := result.request:
         budget = request.total_budget
@@ -42,7 +43,10 @@ def main() -> int:
     today = date.fromisoformat(suite["today"])
 
     rows = []
+    only = sys.argv[1:]
     for case in suite["cases"]:
+        if only and case["id"] not in only:
+            continue
         expected = case["expect"]
         if "ask" in expected:
             expected["ask"] = sorted(expected["ask"])
@@ -76,7 +80,7 @@ def main() -> int:
             "median_latency_s": round(
                 statistics.median(row["usage"]["latency_seconds"] for row in scored), 2
             ),
-            "repairs": sum(row["usage"]["attempts"] > 1 for row in scored),
+            "needed_extra_calls": sum(row["usage"]["attempts"] > 1 for row in scored),
             "input_tokens": sum(row["usage"]["input_tokens"] for row in scored),
             "output_tokens": sum(row["usage"]["output_tokens"] for row in scored),
         }

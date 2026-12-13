@@ -5,12 +5,14 @@ from collections.abc import Iterable
 
 from pydantic import ValidationError
 
-from wandergraph.agent import PlanResult, PlanStatus, plan_trip
+from wandergraph.agent import PlanningSession, PlanResult, PlanStatus
 from wandergraph.config import get_settings
 from wandergraph.intake import MessageTooLongError, run_intake
+from wandergraph.limits import UsageLimiter
 from wandergraph.live_data import new_client
 from wandergraph.llm import GroqLLM, LLMUnavailableError
-from wandergraph.schemas import IntakeStatus, TripRequest
+from wandergraph.review import Approval, Decision, DecisionError
+from wandergraph.schemas import IntakeResult, IntakeStatus, TripRequest
 from wandergraph.travel_options import SampleTravelProvider
 
 MAX_ROUNDS = 3
@@ -27,8 +29,9 @@ def main() -> int:
 
     try:
         message = " ".join(sys.argv[1:]) or input("Where to? ")
-        planner = GroqLLM(settings, model=settings.groq_planner_model)
-        return _converse(message, GroqLLM(settings), planner)
+        limiter = UsageLimiter(settings.max_llm_calls_per_trip, settings.max_tokens_per_trip)
+        planner = GroqLLM(settings, model=settings.groq_planner_model, limiter=limiter)
+        return _converse(message, GroqLLM(settings, limiter=limiter), planner)
     except (LLMUnavailableError, MessageTooLongError) as error:
         print(error, file=sys.stderr)
         return 1
@@ -39,37 +42,102 @@ def main() -> int:
 def _converse(message: str, llm: GroqLLM, planner: GroqLLM) -> int:
     for round_number in range(1, MAX_ROUNDS + 1):
         result = run_intake(message, llm)
+        for text in result.ignored_text:
+            print(f"Ignored, as it looks like an instruction to the AI: {text}")
 
         if result.status is IntakeStatus.OUT_OF_SCOPE:
             print("I can only help with planning trips.")
             return 0
         if result.status is IntakeStatus.READY:
-            for assumption in result.assumptions:
-                print(f"Note: {assumption}")
-            return _plan(result.request, planner)
+            correction = _confirm(result)
+            if not correction:
+                return _plan(result.request, planner)
+            message += f"\ncorrection: {correction}"
+            continue
         if round_number == MAX_ROUNDS or not sys.stdin.isatty():
-            break
+            print("I still need a few details:")
+            for line in _bullets(item.question for item in result.clarifications):
+                print(line)
+            return 0
 
         for item in result.clarifications:
             message += f"\n{item.field}: {input(item.question + ' ')}"
 
-    print("I still need a few details:")
-    for item in result.clarifications:
-        print(f"- {item.question}")
-    return 0
+    print("I couldn't settle the details. Please start again with the full request.")
+    return 1
+
+
+def _confirm(result: IntakeResult) -> str:
+    """Show what will be planned. Return a correction, or "" to go ahead.
+
+    The user is only asked if something was assumed or left out of their message.
+    """
+    trip, budget = result.request, result.request.total_budget
+    print(
+        f"\n{trip.origin} to {', '.join(trip.destinations)}, {trip.start_date or trip.travel_month}"
+    )
+    print(f"{trip.duration_days} days, travellers: {trip.travelers}", end="")
+    print(f", budget {budget.amount:,.0f} {budget.currency} in total" if budget else "")
+    for line in _bullets([*trip.dietary_needs, *trip.interests, *result.assumptions]):
+        print(line)
+
+    if not (result.assumptions or result.ignored_text) or not sys.stdin.isatty():
+        return ""
+    return input("Press Enter if this is right, or type what to correct: ").strip()
 
 
 def _plan(request: TripRequest, llm: GroqLLM) -> int:
     with new_client() as client:
-        result = plan_trip(
+        session = PlanningSession(
             request,
             llm,
             SampleTravelProvider(),
             client,
             on_step=lambda step: print(f"  ... {step}", file=sys.stderr),
         )
-    print(format_result(result))
-    return 1 if result.status is PlanStatus.FAILED else 0
+        result = session.start()
+        print(format_result(result))
+        if result.status is PlanStatus.FAILED:
+            return 1
+        if not sys.stdin.isatty():
+            print("\nThis is a draft. Nobody has approved it.")
+            return 0
+        while result.approval is Approval.PENDING:
+            try:
+                new_result = session.decide(_ask_decision(result))
+            except DecisionError as error:
+                print(error)
+                continue
+            result = new_result
+            if result.approval is Approval.PENDING:
+                print(format_result(result))
+
+    print(
+        "\nPlan approved. Nothing has been booked."
+        if result.approval is Approval.APPROVED
+        else "\nPlan cancelled."
+    )
+    return 0
+
+
+def _ask_decision(result: PlanResult) -> Decision:
+    """Ask until the answer is clear. Nothing counts as approval except typing it."""
+    while True:
+        answer = input(f"\napprove, change ({result.revisions_left} left) or cancel? ").strip()
+        action, _, rest = answer.partition(" ")
+        action = action.lower()
+        if action == "change":
+            return Decision(action="change", feedback=rest or input("What should change? "))
+        if action == "cancel" and not rest:
+            return Decision(action="cancel")
+        if action == "approve" and not rest:
+            if not result.concerns:
+                return Decision(action="approve")
+            print("Please check these first:", *_bullets(result.concerns), sep="\n")
+            if input("Type yes to approve anyway: ").strip().lower() == "yes":
+                return Decision(action="approve", accept_concerns=True)
+            continue
+        print("Please type approve, cancel, or change followed by what to change.")
 
 
 def format_result(result: PlanResult) -> str:
@@ -94,8 +162,12 @@ def format_result(result: PlanResult) -> str:
         lines.append(f"  {name:<12}{getattr(costs, name):>14,.2f}")
 
     if result.status is PlanStatus.OVER_BUDGET:
-        lines += ["", "THIS PLAN IS OVER YOUR BUDGET", *_bullets(result.problems)]
-    lines += ["", "NOTES", *_bullets([*plan.warnings, *result.notes])]
+        lines += ["", "THIS PLAN IS OVER YOUR BUDGET"]
+    if result.concerns:
+        lines += ["", "PLEASE CHECK", *_bullets(result.concerns)]
+    lines += ["", "NOTES", *_bullets(result.notes)]
+    if result.notice:
+        lines += ["", result.notice]
     return "\n".join(lines)
 
 

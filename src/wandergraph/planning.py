@@ -17,6 +17,11 @@ from wandergraph.travel_options import FlightOption, HotelOption
 
 MIN_ACTIVITIES_TO_PRICE = 4
 
+# Getting these wrong can hurt someone, unlike an ordinary food preference.
+_MEDICAL_DIET = re.compile(
+    r"allerg|anaphyla|intoleran|c(o)?eliac|diabet|gluten|lactose|\b(nut|peanut|dairy)s?\b", re.I
+)
+
 
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -89,7 +94,7 @@ def check_plan(
     flights = [toolbox.flights[flight_id] for flight_id in draft.flight_ids]
     stays = [Stay(hotel=toolbox.hotels[s.hotel_id], nights=s.nights) for s in draft.stays]
     problems = _route_problems(flights, request) + _stay_problems(stays, request)
-    problems += _day_problems(draft.days, request)
+    problems += _day_problems(draft.days, request) + _safety_problems(draft, request)
     if problems:
         return None, problems
 
@@ -102,6 +107,10 @@ def check_plan(
         warnings=_warnings(flights, stays),
     )
     return plan, []
+
+
+def medical_needs(request: TripRequest) -> list[str]:
+    return [need for need in request.dietary_needs if _MEDICAL_DIET.search(need)]
 
 
 def rooms_needed(travelers: int) -> int:
@@ -202,6 +211,18 @@ def _day_problems(days: list[DayPlan], request: TripRequest) -> list[str]:
             "Every activity costs 0. Estimate real prices for tours, boats, museums and tickets."
         )
     return problems
+
+
+def _safety_problems(draft: PlanDraft, request: TripRequest) -> list[str]:
+    """Nothing here checks ingredients, so the plan must not promise "peanut-free" food."""
+    words = re.findall(r"[a-z]{3,}", " ".join(medical_needs(request)).casefold())
+    if not words:
+        return []
+    text = " ".join([draft.summary, *(a.description for d in draft.days for a in d.activities)])
+    claim = re.compile(rf"\b({'|'.join(words)}|allergen)s?[\W_]{{0,3}}(free|safe)\b", re.I)
+    if not (found := claim.search(text)):
+        return []
+    return [f'Don\'t claim food is "{found[0]}", as that is unverified. Say to ask the restaurant.']
 
 
 def _warnings(flights: list[FlightOption], stays: list[Stay]) -> list[str]:

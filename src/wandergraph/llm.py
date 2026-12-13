@@ -7,6 +7,7 @@ import groq
 from pydantic import BaseModel, ValidationError
 
 from wandergraph.config import Settings
+from wandergraph.limits import UsageLimiter
 from wandergraph.schemas import LLMUsage
 
 MAX_ATTEMPTS = 2  # the first try, then one repair
@@ -15,6 +16,10 @@ DEFAULT_MAX_TOKENS = 2000
 
 class LLMUnavailableError(Exception):
     """The provider could not be reached or refused the request."""
+
+
+class UsageLimitError(LLMUnavailableError):
+    """This trip has used its share of LLM calls or tokens."""
 
 
 class LLMOutputError(Exception):
@@ -42,7 +47,14 @@ class StructuredLLM(Protocol):
 
 
 class GroqLLM:
-    def __init__(self, settings: Settings, client: Any | None = None, model: str | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        client: Any | None = None,
+        model: str | None = None,
+        limiter: UsageLimiter | None = None,
+    ):
+        self._limiter = limiter
         self._model = model or settings.groq_model
         # The SDK itself retries rate limits, timeouts and server errors with backoff.
         self._client = client or groq.Groq(
@@ -118,6 +130,10 @@ class GroqLLM:
         return reply, usage
 
     def _call(self, messages: list[dict], usage: LLMUsage, **options: Any) -> Any:
+        if self._limiter:
+            if self._limiter.reached:
+                raise UsageLimitError("This trip has reached its AI usage limit.")
+            self._limiter.add_call()
         usage.attempts += 1
         started = time.perf_counter()
         try:
@@ -143,8 +159,14 @@ class GroqLLM:
             usage.latency_seconds += time.perf_counter() - started
 
         if response.usage:
-            usage.input_tokens += response.usage.prompt_tokens
-            usage.output_tokens += response.usage.completion_tokens
+            used = LLMUsage(
+                input_tokens=response.usage.prompt_tokens,
+                output_tokens=response.usage.completion_tokens,
+            )
+            usage.input_tokens += used.input_tokens
+            usage.output_tokens += used.output_tokens
+            if self._limiter:
+                self._limiter.add_tokens(used)
         return response.choices[0].message
 
 

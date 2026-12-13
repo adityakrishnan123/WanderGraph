@@ -6,8 +6,11 @@ import pytest
 from pydantic import BaseModel
 
 from wandergraph.config import Settings
-from wandergraph.llm import GroqLLM, LLMOutputError, LLMUnavailableError
+from wandergraph.limits import UsageLimiter
+from wandergraph.llm import GroqLLM, LLMOutputError, LLMUnavailableError, UsageLimitError
 from wandergraph.schemas import TripDraft
+
+SETTINGS = Settings(groq_api_key="test", _env_file=None)
 
 
 class City(BaseModel):
@@ -37,7 +40,7 @@ class FakeClient:
 
 
 def llm(client) -> GroqLLM:
-    return GroqLLM(Settings(groq_api_key="test", _env_file=None), client)
+    return GroqLLM(SETTINGS, client)
 
 
 def test_valid_output():
@@ -122,3 +125,19 @@ def test_rate_limit_says_when_to_retry():
     with pytest.raises(LLMUnavailableError, match="in 90 seconds") as caught:
         llm(FakeClient(error)).chat([], [])
     assert "org_secret" not in str(caught.value)
+
+
+def test_the_limit_is_shared_and_stops_before_calling():
+    limiter = UsageLimiter(max_calls=2, max_tokens=10_000)
+    first, second = FakeClient("a", "b"), FakeClient("c")
+    GroqLLM(SETTINGS, client=first, limiter=limiter).chat([], [])
+    GroqLLM(SETTINGS, client=second, limiter=limiter).chat([], [])
+    with pytest.raises(UsageLimitError):
+        GroqLLM(SETTINGS, client=first, limiter=limiter).chat([], [])
+    assert len(first.requests) == 1
+
+
+def test_tokens_count_towards_the_limit():
+    limiter = UsageLimiter(max_calls=100, max_tokens=1)
+    GroqLLM(SETTINGS, client=FakeClient("a"), limiter=limiter).chat([], [])
+    assert limiter.reached

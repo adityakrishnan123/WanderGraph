@@ -2,7 +2,7 @@ from datetime import date
 
 import pytest
 
-from wandergraph.grounding import mentions_day, mentions_year
+from wandergraph.grounding import mentions_day, mentions_words, mentions_year
 
 APRIL_10 = date(2027, 4, 10)
 
@@ -36,3 +36,11 @@ def test_years():
     assert mentions_year(2027, "April 2027")
     assert mentions_year(2027, "April next year")
     assert not mentions_year(2027, "this December")
+
+
+def test_words_may_come_from_different_answers():
+    message = "Goa under 40k, not 1,500\nbudget_currency: rupees"
+    assert mentions_words("40k rupees", message)
+    assert not mentions_words("4 rupees", message)
+    assert not mentions_words("500 rupees", message)
+    assert not mentions_words("90k rupees", message)
