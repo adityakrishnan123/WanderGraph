@@ -69,12 +69,14 @@ class SerpApiProvider:
         client: httpx.Client,
         cache: Path | None = None,
         trace: Trace | None = None,
+        before_search: Callable[[], None] = lambda: None,
     ):
         self._trace = trace or Trace()
         self._key = api_key
         self._client = client
         self._cache = cache or Path.home() / ".wandergraph" / "cache"
         self._searches = 0
+        self._before_search = before_search  # may refuse by raising DataUnavailableError
 
     def flights(
         self,
@@ -107,7 +109,7 @@ class SerpApiProvider:
             "type": 2,  # one way
             "adults": travelers,
         }
-        return self._cached(
+        return self.cached(
             FlightOption, params, lambda data: _read_flights(data, origin, destination, travelers)
         )
 
@@ -125,7 +127,7 @@ class SerpApiProvider:
             "time": f"depart_at:{moment}",
         }
         try:
-            return self._cached(
+            return self.cached(
                 FlightOption,
                 params,
                 lambda data: _read_transit(data, origin, destination, day, after),
@@ -143,7 +145,7 @@ class SerpApiProvider:
         }
         for last_try in (False, True):  # this search fails now and then
             try:
-                return self._cached(Place, params, _read_places, WEB_CACHE_HOURS)
+                return self.cached(Place, params, _read_places, WEB_CACHE_HOURS)
             except DataUnavailableError:
                 if last_try:
                     raise
@@ -151,7 +153,7 @@ class SerpApiProvider:
 
     def search_web(self, query: str) -> list[WebResult]:
         params = {"engine": "google", "q": query}
-        return self._cached(WebResult, params, _read_web, WEB_CACHE_HOURS)
+        return self.cached(WebResult, params, _read_web, WEB_CACHE_HOURS)
 
     def hotels(
         self, city: City, check_in: date, check_out: date, travelers: int
@@ -163,26 +165,29 @@ class SerpApiProvider:
             "check_out_date": check_out.isoformat(),
             "adults": min(travelers, 2),
         }
-        return self._cached(
+        return self.cached(
             HotelOption, params, lambda data: _read_hotels(data, city, check_in, check_out)
         )
 
-    def _cached[T: BaseModel](
+    def cached[T: BaseModel](
         self,
         model: type[T],
         params: dict,
         read: Callable[[dict], list[T]],
         hours: int = CACHE_HOURS,
     ) -> list[T]:
+        """Use a saved result if it is recent enough, or search and save what "read" finds."""
         name = sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()[:32]
         file = self._cache / f"{name}.json"
         options = TypeAdapter(list[model])
         try:
             if time.time() - file.stat().st_mtime < hours * 3600:
-                saved = options.validate_json(file.read_bytes())
-                self._trace.add("search", engine=params["engine"], saved=True, error="")
-                return saved
-        except (OSError, ValueError):
+                saved = json.loads(file.read_bytes())
+                if all(model.model_fields.keys() <= each.keys() for each in saved):
+                    self._trace.add("search", engine=params["engine"], saved=True, error="")
+                    return options.validate_python(saved)
+                # Saved by an older version that knew less, such as no photos. Search again.
+        except (OSError, ValueError, AttributeError):
             pass  # not saved yet, or not readable, so search again
 
         found = read(self._search(params))
@@ -197,6 +202,7 @@ class SerpApiProvider:
     def _search(self, params: dict) -> dict:
         if self._searches >= MAX_SEARCHES_PER_TRIP:
             raise DataUnavailableError("This trip has used all its searches.")
+        self._before_search()
         self._searches += 1
         problem = "failed"
         try:
@@ -212,12 +218,12 @@ class SerpApiProvider:
             data = get_json(self._client, SEARCH_URL, params | options, timeout=60)
         except DataUnavailableError as error:
             raise DataUnavailableError(
-                "The flight and hotel search failed. Check the SerpApi key, and whether the "
+                "The travel search failed. Check the SerpApi key, and whether the "
                 "free monthly searches are used up."
             ) from error
         problem = str(data.get("error", ""))
         if problem and "any results" not in problem:
-            raise DataUnavailableError("The flight and hotel search returned an error.")
+            raise DataUnavailableError("The travel search returned an error.")
         return data
 
 
@@ -320,6 +326,7 @@ def _read_places(data: dict) -> list[Place]:
                     type=item.get("type") or "",
                     rating=item.get("rating"),
                     website=item.get("website") or "",
+                    photo=item.get("thumbnail") or "",
                     hours={day: str(text).replace("\u202f", " ") for day, text in hours.items()},
                 )
             )
@@ -367,6 +374,7 @@ def _read_hotels(data: dict, city: City, check_in: date, check_out: date) -> lis
                     rating=item["overall_rating"],
                     reviews=item.get("reviews") or 0,
                     km_from_centre=round(km, 1),
+                    photo=next((i.get("thumbnail", "") for i in item.get("images") or []), ""),
                     is_live=True,
                     link=link,
                 )

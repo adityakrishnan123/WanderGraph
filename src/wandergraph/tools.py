@@ -204,6 +204,11 @@ class Toolbox:
                     return place
         return None
 
+    def photos(self) -> dict[str, str]:
+        """Photos by name, for every place and hotel found."""
+        groups = (*self.sights.values(), *self.restaurants.values(), self.hotels.values())
+        return {each.name: each.photo for group in groups for each in group if each.photo}
+
     def _add_fares(self, options: list[FlightOption]) -> None:
         """Trains and buses come without a fare, so look for one with a source."""
         rides = [option for option in options if option.mode == "transit"]

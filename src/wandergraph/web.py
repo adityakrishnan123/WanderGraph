@@ -13,23 +13,26 @@ import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, timedelta
 from importlib.resources import files
 from secrets import token_urlsafe
-from typing import Literal
+from typing import Annotated, Literal, Self
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from wandergraph.agent import PlanningSession, PlanResult, PlanStatus
+from wandergraph.agent import PlanningSession, PlanResult, PlanStatus, SavedPlace
 from wandergraph.config import Settings, get_settings
+from wandergraph.explore import TOPICS, Explorer, Kind, Sort
 from wandergraph.google_travel import start_date_problem
 from wandergraph.intake import MAX_MESSAGE_CHARS, run_intake
-from wandergraph.live_data import new_client
+from wandergraph.live_data import DataUnavailableError, new_client, units_per_usd
 from wandergraph.llm import LLMUnavailableError
+from wandergraph.places import City, country_name, find_to_browse, suggest_cities
 from wandergraph.review import Approval, Decision, DecisionError
 from wandergraph.schemas import IntakeResult, IntakeStatus
 from wandergraph.setup import new_llm, new_provider
@@ -38,6 +41,8 @@ from wandergraph.views import plan_view, step_view, trace_view
 
 KEEP_SECONDS = 2 * 3600
 MAX_OPEN_TRIPS = 50
+RATE_SECONDS = 6 * 3600
+MAX_NIGHTS = 30
 MAX_ROUNDS = 5  # how often the request can be answered or corrected
 STATIC = files("wandergraph") / "static"
 
@@ -46,6 +51,7 @@ log = logging.getLogger("wandergraph")
 
 class NewTrip(BaseModel):
     message: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
+    saved: list[SavedPlace] = Field(default=[], max_length=15)
 
 
 class Reply(BaseModel):
@@ -56,17 +62,35 @@ class Reply(BaseModel):
     start_date: date | None = None
 
 
+CityName = Annotated[str, Query(max_length=120, description="Such as Singapore,SG")]
+
+
+class StayDates(BaseModel):
+    check_in: date
+    check_out: date
+    guests: int = Field(default=2, ge=1, le=6)
+
+    @model_validator(mode="after")
+    def _makes_sense(self) -> Self:
+        if self.check_in < date.today():
+            raise ValueError("Check-in can't be in the past.")
+        if not timedelta(0) < self.check_out - self.check_in <= timedelta(days=MAX_NIGHTS):
+            raise ValueError(f"A stay is 1 to {MAX_NIGHTS} nights.")
+        return self
+
+
 Stage = Literal["working", "questions", "confirm", "plan", "done", "failed"]
 
 
 class Trip:
     """One visitor's trip. Only one thing happens at a time: working, or waiting for the user."""
 
-    def __init__(self, message: str, settings: Settings, client: httpx.Client, workers):
+    def __init__(self, asked: NewTrip, settings: Settings, client: httpx.Client, workers):
         self.id = token_urlsafe(16)  # hard to guess, as it is all that protects a trip
         self.used = time.monotonic()
         self.stage: Stage = "working"
-        self._message = message
+        self._message = asked.message
+        self._saved = asked.saved
         self._settings = settings
         self._client = client
         self._workers = workers
@@ -165,6 +189,7 @@ class Trip:
             self._client,
             on_step=self._step,
             trace=self._trace,
+            saved=self._saved,
         )
         self._show(self._session.start())
 
@@ -213,15 +238,15 @@ class Trip:
 class Trips:
     """All open trips, and the limits that keep visitors from using up the free API plans."""
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, client: httpx.Client):
         self._settings = settings
         self._trips: dict[str, Trip] = {}
         self._started: deque[tuple[float, str]] = deque()  # in the last 24 hours
-        self._client = new_client()
+        self._client = client
         self._workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="trip")
         self._lock = threading.Lock()
 
-    def start(self, message: str, visitor: str) -> Trip:
+    def start(self, asked: NewTrip, visitor: str) -> Trip:
         with self._lock:
             now = time.monotonic()
             self._forget_old(now)
@@ -233,7 +258,7 @@ class Trips:
             if len(self._trips) >= MAX_OPEN_TRIPS:
                 raise HTTPException(503, "Too many people are planning. Try again soon.")
             self._started.append((now, visitor))
-            trip = Trip(message, self._settings, self._client, self._workers)
+            trip = Trip(asked, self._settings, self._client, self._workers)
             self._trips[trip.id] = trip
             return trip
 
@@ -251,16 +276,28 @@ class Trips:
         }
 
 
+def _city(text: str) -> City:
+    name, _, code = text.rpartition(",")
+    if city := find_to_browse(name, code):
+        return city
+    raise HTTPException(404, "I don't know that city. Choose one from the list.")
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
-    trips = Trips(settings)
+    client = new_client()
+    trips = Trips(settings, client)
+    explorer = Explorer(settings.serpapi_api_key, client, settings.max_browse_searches_per_day)
+    rates: dict[str, tuple[float, float]] = {}
+    suggest_cities("a city")  # loads the city list, so that the first visitor needn't wait
     app = FastAPI(title="WanderGraph", docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware("http")
     async def add_safety_headers(request: Request, call_next):
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            "default-src 'self'; img-src 'self' https://*.googleusercontent.com "
+            "https://*.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         )
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -271,6 +308,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(DecisionError)
     async def refuse(request: Request, error: DecisionError):
         return JSONResponse({"detail": str(error)}, status_code=409)
+
+    @app.exception_handler(DataUnavailableError)
+    async def no_data(request: Request, error: DataUnavailableError):
+        return JSONResponse({"detail": str(error)}, status_code=503)
 
     @app.get("/")
     def page():
@@ -283,12 +324,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/info")
     def info():
         example = (STATIC / "example.json").is_file()
-        return {"live": bool(settings.serpapi_api_key), "example": example}
+        topics = {kind: list(names) for kind, names in TOPICS.items()}
+        return {"live": bool(settings.serpapi_api_key), "example": example, "topics": topics}
+
+    @app.get("/api/cities")
+    def cities(q: Annotated[str, Query(max_length=100)]):
+        return [
+            {"name": city.name, "code": city.country_code, "country": country_name(code)}
+            for city in suggest_cities(q)
+            if (code := city.country_code)
+        ]
+
+    @app.get("/api/rate/{currency}")
+    def rate(currency: Annotated[str, PathParam(pattern="^[A-Z]{3}$")]):
+        if currency not in rates or time.monotonic() - rates[currency][0] > RATE_SECONDS:
+            rates[currency] = (time.monotonic(), float(units_per_usd(currency, client)))
+        return {"per_usd": rates[currency][1]}
+
+    @app.get("/api/explore/hotels")
+    def hotels(city: CityName, stay: Annotated[StayDates, Query()]):
+        return explorer.hotels(_city(city), stay.check_in, stay.check_out, stay.guests)
+
+    @app.get("/api/explore/hotels/{token}")
+    def hotel(
+        token: Annotated[str, PathParam(pattern=r"^[\w=-]{10,200}$")],
+        city: CityName,
+        stay: Annotated[StayDates, Query()],
+    ):
+        found = explorer.hotel(token, _city(city), stay.check_in, stay.check_out, stay.guests)
+        if not found:
+            raise HTTPException(404, "This hotel has no details for those dates.")
+        return found
+
+    @app.get("/api/explore/{kind}")
+    def places(kind: Kind, city: CityName, topic: str = ""):
+        return explorer.places(_city(city), kind, topic)
+
+    @app.get("/api/reviews/{place_id}")
+    def reviews(
+        place_id: Annotated[str, PathParam(pattern=r"^\d{1,20}$")],
+        words: Annotated[str, Query(max_length=60)] = "",
+        sort: Sort = "relevant",
+        page: Annotated[str, Query(max_length=600)] = "",
+    ):
+        return explorer.reviews(place_id, words.strip(), sort, page) or {}
 
     @app.post("/api/trips", status_code=201)
     def new_trip(body: NewTrip, request: Request):
         visitor = request.client.host if request.client else "unknown"
-        return trips.start(body.message, visitor).view()
+        return trips.start(body, visitor).view()
 
     @app.get("/api/trips/{trip_id}")
     def get_trip(trip_id: str):

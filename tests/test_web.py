@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from test_agent import ScriptedLLM, item, web
 
-from wandergraph import views
+from wandergraph import explore, views
 from wandergraph import web as server
 from wandergraph.config import Settings
 from wandergraph.llm import LLMUnavailableError
@@ -87,7 +87,7 @@ class FakeLLM(ScriptedLLM):
 def start(monkeypatch, tmp_path):
     """Start the server and one trip. Returns the browser, the LLM and the trip's address."""
 
-    def run(intakes=None, drafts=None, message=MESSAGE, **settings):
+    def run(intakes=None, drafts=None, message=MESSAGE, saved=(), **settings):
         import httpx
 
         llm = FakeLLM(intakes or [trip_draft()], drafts or [plan_draft()])
@@ -99,7 +99,7 @@ def start(monkeypatch, tmp_path):
         monkeypatch.setattr(server, "TRACE_FOLDER", tmp_path)
         options = Settings(_env_file=None, gemini_api_key="test-key", **settings)
         browser = TestClient(server.create_app(options))
-        reply = browser.post("/api/trips", json={"message": message})
+        reply = browser.post("/api/trips", json={"message": message, "saved": list(saved)})
         assert reply.status_code == 201
         return browser, llm, f"/api/trips/{reply.json()['id']}"
 
@@ -139,6 +139,16 @@ def test_from_request_to_approval(start):
     assert (final["stage"], final["plan"]["approval"]) == ("done", "approved")
     late = browser.post(f"{url}/decision", json={"action": "cancel"})
     assert late.status_code == 409
+
+
+def test_saved_places_reach_the_planner_and_misses_are_shown(start):
+    saved = [{"name": "Zoo", "kind": "sights"}, {"name": "Night Market", "kind": "restaurants"}]
+    browser, llm, url = start(saved=saved)
+    plan = wait(browser, url)["plan"]
+    assert [place["name"] for place in llm.briefs[0]["saved_places"]] == ["Zoo", "Night Market"]
+    assert plan["saved_left_out"] == ["Night Market"]
+    too_many = {"message": MESSAGE, "saved": saved * 10}
+    assert browser.post("/api/trips", json=too_many).status_code == 422
 
 
 def test_missing_details_are_asked_for(start):
@@ -229,8 +239,8 @@ def test_the_page_and_its_safety_headers(start):
 
 
 def test_only_web_addresses_become_links():
-    assert views.safe_link("https://example.com") == "https://example.com"
-    assert views.safe_link("javascript:alert(1)") == ""
+    assert explore.web_link("https://example.com") == "https://example.com"
+    assert explore.web_link("javascript:alert(1)") == ""
 
 
 def test_steps_are_written_for_people():

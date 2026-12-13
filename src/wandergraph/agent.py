@@ -13,11 +13,11 @@ Every loop has a limit, so a run always ends. No plan is approved without a pers
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Protocol, TypedDict
+from typing import Any, Literal, Protocol, TypedDict
 
 import httpx
 from langgraph.checkpoint.memory import InMemorySaver
@@ -100,6 +100,11 @@ SOURCED_PRICES_RULE = """\
 - If known_prices_usd is given, use it to choose cheaper activities when over budget.
 """
 
+SAVED_PLACES_RULE = """\
+- saved_places are ones the user wants to visit. Include every one that fits the route, budget, diet
+  and opening hours, using its exact name as the place. Choose a saved hotel if it is listed.
+"""
+
 MEDICAL_DIET_RULE = """\
 - The traveller has a medical diet. Never call a place or dish safe or free of something, as you
   can't know. Say what to ask the restaurant instead.
@@ -123,11 +128,20 @@ class PlanResult(BaseModel):
     approval: Approval | None = None  # None if there is no plan to approve
     concerns: list[str] = []  # must be accepted before the plan can be approved
     choices: list[ChoiceGroup] = []  # what the user can pick instead
+    saved_left_out: list[str] = []  # saved places that aren't in the plan
+    photos: dict[str, str] = {}  # by the name of a place
     notice: str = ""  # what happened to the last change request
     revisions_left: int = 0
     notes: list[str] = []
     steps: list[str] = []
     usage: LLMUsage = Field(default_factory=LLMUsage)
+
+
+class SavedPlace(BaseModel):
+    """Something the user saved while browsing."""
+
+    name: str = Field(min_length=1, max_length=150)
+    kind: Literal["hotels", "sights", "tours", "restaurants"]
 
 
 class AgentState(TypedDict):
@@ -171,8 +185,10 @@ class PlanningSession:
         today: date | None = None,
         on_step: Callable[[str], None] = lambda step: None,
         trace: Trace | None = None,
+        saved: Sequence[SavedPlace] = (),
     ):
         self.trace = trace or Trace()
+        self.saved = saved
         self.request = request
         self.llm = llm
         self.client = client
@@ -248,12 +264,27 @@ class PlanningSession:
             approval=state["approval"],
             concerns=self._concerns(state) if state["plan"] else [],
             choices=self._choices(state) if state["approval"] is Approval.PENDING else [],
+            saved_left_out=self._saved_left_out(state["plan"]),
+            photos=self.toolbox.photos(),
             notice=state["notice"],
             revisions_left=MAX_REVISIONS - state["revisions"],
             notes=self.notes,
             steps=self.steps,
             usage=self.usage,
         )
+
+    def _saved_left_out(self, plan: TripPlan | None) -> list[str]:
+        if plan is None:
+            return []
+        used = [item.place for day in plan.days for item in day.activities if item.place]
+        text = [item.description for day in plan.days for item in day.activities]
+        used = {name.casefold() for name in used + [stay.hotel.name for stay in plan.stays]}
+        return [
+            place.name
+            for place in self.saved
+            if place.name.casefold() not in used
+            and not any(place.name.casefold() in line.casefold() for line in text)
+        ]
 
     def _choices(self, state: dict) -> list[ChoiceGroup]:
         return find_choices(state["plan"], self.request, self.toolbox, self.rate, self.prices)
@@ -551,6 +582,8 @@ class PlanningSession:
         prompt = PLAN_PROMPT
         if self.toolbox.prices:
             prompt += SOURCED_PRICES_RULE
+        if self.saved:
+            prompt += SAVED_PLACES_RULE
         if medical_needs(self.request):
             prompt += MEDICAL_DIET_RULE
         return prompt
@@ -597,6 +630,7 @@ class PlanningSession:
 
     def _planning_brief(self, state: AgentState) -> str:
         request = self.request
+        saved_names = {place.name for place in self.saved}
         brief = {
             "trip": {key: value for key, value in self._trip().items() if key != "total_budget"},
             "rooms": rooms_needed(request.travelers),
@@ -604,7 +638,7 @@ class PlanningSession:
             "hotels": [
                 describe_hotel(hotel)
                 for hotel in self.toolbox.hotels.values()
-                if state["changes"] or not hotel.is_extra
+                if state["changes"] or not hotel.is_extra or hotel.name in saved_names
             ],
             "weather": [w.model_dump() for w in self.toolbox.weather.values()],
         }
@@ -615,6 +649,8 @@ class PlanningSession:
             brief["budget_usd_for_whole_group"] = round(float(self.budget.amount / self.rate), 2)
         if self.toolbox.prices:
             brief |= self._places_brief()
+        if self.saved:
+            brief["saved_places"] = [place.model_dump() for place in self.saved]
         if state["changes"]:
             current = state["previous"]["plan_draft"].model_dump(mode="json")
             brief["current_plan"] = current | (state["locked"] or {})

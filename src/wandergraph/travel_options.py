@@ -58,6 +58,7 @@ class HotelOption(BaseModel):
     is_extra: bool = False  # kept as an alternative for the user, not shown to the LLM at first
     is_live: bool = False
     link: str = ""
+    photo: str = ""
 
 
 class Place(BaseModel):
@@ -67,6 +68,7 @@ class Place(BaseModel):
     type: str = ""
     rating: float | None = None
     website: str = ""
+    photo: str = ""
     hours: dict[str, str] = {}  # by weekday, in lower case
 
     @property

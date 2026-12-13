@@ -3,6 +3,8 @@
 An AI trip planner whose output is checked by code: real routes, budgets that add up, and no
 plan shown as valid unless it passes every rule.
 
+![Comparing hotels in the web page](docs/hotels.png)
+
 ![A finished plan in the web page](docs/plan.png)
 
 **Status:** in a web page or the terminal, it turns a message into a checked day-by-day plan with costs, which a person approves,
@@ -19,6 +21,7 @@ for another one it found. Nothing can be booked.
 - [x] 4. Guardrails: safety checks, rate limits and human approval
 - [x] 5. Evaluation: test sets, trip records and cost tracking
 - [x] 6. Web page, Docker and automatic checks
+- [x] 7. Browsing: photos, reviews, price comparison and saved trips
 
 ## Web page
 
@@ -32,6 +35,26 @@ Or with Docker, after adding your keys to `.env`:
 docker build -t wandergraph .
 docker run --rm -p 8000:8000 --env-file .env wandergraph
 ```
+
+### Browse and save
+
+- **Hotels, things to do, restaurants and tours** in any city, with photos, ratings, filters and sorting.
+- **Price comparison:** what each booking site charges for a hotel on your dates, with links. You book
+  on that site, not here.
+- **Reviews** by Google users, with their photos. Search them for words such as "wifi", or sort by
+  newest or lowest rating.
+- **Top picks:** up to 3 of the results shown, rated 4.5 or more by at least 100 people. Each rating is
+  pulled towards the average, more so with few reviews, so two perfect reviews don't win. This is a
+  rule in code, not an award.
+- **Saved trips:** collect places with the heart, then let the AI plan around them. Places that don't
+  fit are listed. Saved trips stay in your browser.
+
+Browsing needs a SerpApi key. Opening a list, a hotel or a place's reviews uses one search each, unless
+it was opened recently. New searches stop at 30 a day, which `MAX_BROWSE_SEARCHES_PER_DAY` changes.
+Keep an eye on the total: the free plan has 250 a month, for browsing and planning together. Each list
+has up to 20 places, and filters only cover those. Users can't write reviews, as there are no accounts.
+
+### Plan
 
 The page shows each step while it works, the plan with its costs and price sources, and buttons to
 change, approve or cancel it. "See a finished plan" opens a saved example and uses no AI calls.
@@ -174,6 +197,7 @@ don't enter personal details.
 | `review.py` | Approval rules and concerns |
 | `limits.py` | Usage limit per trip |
 | `tracing.py`, `report.py` | Trip records, cost and the report |
+| `explore.py` | Hotels, places, reviews and prices by booking site, for browsing |
 | `web.py`, `views.py`, `static/` | Web server, what the page is given, and the page |
 | `setup.py` | Builds the LLM and travel provider from the settings |
 | `tools.py` | Tools the research agent can call |

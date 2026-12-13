@@ -23,6 +23,7 @@ _MANALI = {
     "countrycode": "IN",
     "latitude": 32.2574,
     "longitude": 77.17481,
+    "population": 8096,
 }
 FAR_AIRPORT_KM = 300
 MAX_AIRPORTS = 5
@@ -38,6 +39,13 @@ class City(BaseModel):
     @property
     def label(self) -> str:
         return f"{self.name}, {self.country_code}"
+
+
+# Not in the city data, but among the most searched. The position is the middle of the region.
+_REGIONS = [
+    City(id=-1, name="Goa", country_code="IN", latitude=15.4, longitude=73.95),
+    City(id=-2, name="Bali", country_code="ID", latitude=-8.55, longitude=115.2),
+]
 
 
 @lru_cache
@@ -57,13 +65,44 @@ def find_city(name: str, country_code: str) -> City | None:
     found = _index().get((country_code.strip().upper(), normalize(name)))
     if not found:
         return None
+    return _city(found)
+
+
+def _city(data: dict) -> City:
     return City(
-        id=found["geonameid"],
-        name=found["name"],
-        country_code=found["countrycode"],
-        latitude=found["latitude"],
-        longitude=found["longitude"],
+        id=data["geonameid"],
+        name=data["name"],
+        country_code=data["countrycode"],
+        latitude=data["latitude"],
+        longitude=data["longitude"],
     )
+
+
+def suggest_cities(text: str, limit: int = 6) -> list[City]:
+    """The largest cities with a name that starts with this text."""
+    start = normalize(text)
+    if len(start) < 2:
+        return []
+    regions = [place for place in _REGIONS if normalize(place.name).startswith(start)]
+    # Other spellings only count if typed in full, so "bombay" finds Mumbai.
+    found = {
+        city["geonameid"]: city
+        for (_, name), city in _index().items()
+        if name == start or (name.startswith(start) and normalize(city["name"]).startswith(start))
+    }
+    best = sorted(
+        found.values(),
+        key=lambda c: (not normalize(c["name"]).startswith(start), -c["population"]),
+    )
+    return [*regions, *map(_city, best)][:limit]
+
+
+def find_to_browse(name: str, country_code: str) -> City | None:
+    """Find a city, or a region people search for as if it were one."""
+    for place in _REGIONS:
+        if (place.country_code, normalize(place.name)) == (country_code.upper(), normalize(name)):
+            return place
+    return find_city(name, country_code)
 
 
 @lru_cache

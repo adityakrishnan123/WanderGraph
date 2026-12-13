@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     # For the web page, so that visitors can't use up the free plans.
     max_trips_per_day: int = 20
     max_trips_per_visitor_per_hour: int = 5
+    max_browse_searches_per_day: int = 30  # new ones. Saved results don't count
 
     @model_validator(mode="after")
     def _has_key(self) -> Self:

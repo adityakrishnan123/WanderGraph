@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from wandergraph.agent import PlanResult
 from wandergraph.choices import Choice, ChoiceGroup
+from wandergraph.explore import photo_link, web_link
 from wandergraph.prices import MAX_SOURCES_SHOWN, PricedItem
 from wandergraph.schemas import TripRequest
 from wandergraph.tracing import TraceSummary
@@ -29,6 +30,7 @@ def plan_view(result: PlanResult, rate: Decimal, request: TripRequest) -> dict:
                     "kind": item.kind,
                     "place": item.place,
                     "text": item.description,
+                    "photo": photo_link(result.photos.get(item.place)),
                     "options": _options(groups.get(("place", slot)), rate),
                 }
             )
@@ -61,13 +63,14 @@ def plan_view(result: PlanResult, rate: Decimal, request: TripRequest) -> dict:
         "stays": [
             {
                 "name": stay.hotel.name,
+                "photo": photo_link(stay.hotel.photo),
                 "city": stay.hotel.city.name,
                 "check_in": str(stay.check_in),
                 "check_out": str(stay.check_out),
                 "nights": stay.nights,
                 "price": _night_price(stay.hotel, rate),
                 "details": _hotel_details(stay.hotel),
-                "link": safe_link(stay.hotel.link),
+                "link": web_link(stay.hotel.link),
                 "options": _options(groups.get(("hotel", number)), rate),
             }
             for number, stay in enumerate(plan.stays)
@@ -77,6 +80,7 @@ def plan_view(result: PlanResult, rate: Decimal, request: TripRequest) -> dict:
         "concerns": result.concerns,
         "notes": result.notes,
         "notice": result.notice,
+        "saved_left_out": result.saved_left_out,
         "revisions_left": result.revisions_left,
     }
 
@@ -102,11 +106,6 @@ def step_view(step: str) -> str:
     return f"{text}. It didn't work: {match[4]}" if match[4] else text
 
 
-def safe_link(link: str) -> str:
-    """Links come from search results, so anything but a web address is dropped."""
-    return link if re.match(r"https?://", link, re.I) else ""
-
-
 def _travel(flight: FlightOption, rate: Decimal) -> dict:
     return {
         "mode": flight.mode,
@@ -121,7 +120,7 @@ def _travel(flight: FlightOption, rate: Decimal) -> dict:
         "hours": flight.hours,
         "stops": _stops(flight),
         "price": _ticket_price(flight, rate),
-        "link": safe_link(flight.link),
+        "link": web_link(flight.link),
     }
 
 
@@ -157,6 +156,7 @@ def _option(choice: Choice, rate: Decimal, is_meal: bool) -> dict:
     return {
         "key": choice.key,
         "name": option.name,
+        "photo": photo_link(getattr(option, "photo", "")),
         "in_plan": choice.in_plan,
         "details": details,
         "price": price,
@@ -198,7 +198,7 @@ def _sources(item: PricedItem) -> dict:
                 "currency": source.currency,
                 "quote": source.quote,
                 "site": source.site,
-                "link": safe_link(source.link),
+                "link": web_link(source.link),
                 "official": source.official,
                 "used": source is item.best,
             }

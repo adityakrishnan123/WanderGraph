@@ -3,15 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="An AI trip planner that checks its own work and links prices to their sources.">
+<meta name="description" content="Compare hotels, read reviews, save places and plan trips with AI.">
 <title>WanderGraph</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="/"><img src="/static/icon.svg" alt="" width="28" height="28">WanderGraph</a>
-  <a class="plain" href="https://github.com/adityakrishnan123/WanderGraph" rel="noopener">Source code</a>
+  <a class="brand" href="#/"><img src="/static/icon.svg" alt="" width="28" height="28">WanderGraph</a>
+  <nav class="pages" aria-label="Pages">
+    <a href="#/">Explore</a>
+    <a href="#/plan">Plan with AI</a>
+    <a href="#/saved">Saved<span id="saved-count"></span></a>
+    <a class="plain" href="https://github.com/adityakrishnan123/WanderGraph" rel="noopener">Source code</a>
+  </nav>
 </header>
 <main id="main" tabindex="-1"><noscript>This page needs JavaScript.</noscript></main>
 <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
