@@ -3,7 +3,9 @@
 An AI trip planner whose output is checked by code: real routes, budgets that add up, and no
 plan shown as valid unless it passes every rule.
 
-**Status:** it turns a message into a checked day-by-day plan with costs, which a person approves,
+![A finished plan in the web page](docs/plan.png)
+
+**Status:** in a web page or the terminal, it turns a message into a checked day-by-day plan with costs, which a person approves,
 changes or cancels. With a SerpApi key, it uses real flights, hotels, trains and buses for your
 dates, and every ticket, meal and fare price links to its source. Without one, it uses clearly
 labelled **sample data**. You can swap any flight, train, bus, hotel, restaurant or sight
@@ -16,7 +18,36 @@ for another one it found. Nothing can be booked.
 - [x] 3. Agents: research tools, planning, checks, retries and stopping rules
 - [x] 4. Guardrails: safety checks, rate limits and human approval
 - [x] 5. Evaluation: test sets, trip records and cost tracking
-- [ ] 6. Web UI, Docker and CI
+- [x] 6. Web page, Docker and automatic checks
+
+## Web page
+
+```powershell
+wandergraph-web     # then open http://localhost:8000
+```
+
+Or with Docker, after adding your keys to `.env`:
+
+```powershell
+docker build -t wandergraph .
+docker run --rm -p 8000:8000 --env-file .env wandergraph
+```
+
+The page shows each step while it works, the plan with its costs and price sources, and buttons to
+change, approve or cancel it. "See a finished plan" opens a saved example and uses no AI calls.
+
+- **Plain HTML, CSS and JavaScript** on a small FastAPI server. All rules stay in Python; the page only
+  shows the result and sends your choices.
+- **Limits:** 5 trips an hour per visitor and 20 a day in total, set in `.env`, to protect free quotas.
+- **Safety:** text from the web or the AI is never treated as HTML, only web addresses become links, and
+  users don't see internal errors. The Docker image holds no keys and doesn't run as root.
+
+Not hosted publicly yet. Trips are kept in memory for 2 hours, so a restart loses them and only one
+server process can run. There are no accounts: anyone with a trip's address can open it. Behind a
+proxy, all visitors would count as one for the hourly limit.
+
+Every push to `main` runs the linter and the offline tests on GitHub, then builds and starts the Docker
+image.
 
 ## How intake works
 
@@ -95,6 +126,7 @@ are shown per stay, the ones closest in price to the current hotel. Type `pick 9
 - **Flights, trains and buses** at similar times are swapped the same way. If the times differ more,
   the LLM rewrites the days, which uses one of the 3 changes. Code locks the user's choice, so the LLM
   can't replace it.
+- **Hotel dates:** if a hotel was searched for the wrong nights, code searches it again for the right ones.
 - **A different arrival day** means different hotel nights, so the hotel is priced again for the new
   dates. If that fails, the plan stays as it was.
 - **Going over budget** is allowed for a choice of your own, but has to be accepted before approving.
@@ -142,6 +174,7 @@ don't enter personal details.
 | `review.py` | Approval rules and concerns |
 | `limits.py` | Usage limit per trip |
 | `tracing.py`, `report.py` | Trip records, cost and the report |
+| `web.py`, `views.py`, `static/` | Web server, what the page is given, and the page |
 | `setup.py` | Builds the LLM and travel provider from the settings |
 | `tools.py` | Tools the research agent can call |
 | `planning.py` | Plan checks and cost calculation |
@@ -169,6 +202,7 @@ wandergraph "5 days in Tokyo from Delhi in March, 1.5 lakh rupees, vegetarian"
 pytest                       # offline, no key needed
 python evals/run_intake.py   # these two call the live model
 python evals/run_planner.py
+wandergraph-web              # the web page
 wandergraph-report           # how past trips went
 ```
 

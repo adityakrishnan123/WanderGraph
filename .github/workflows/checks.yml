@@ -1,0 +1,37 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pytest # offline, so no keys are needed
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t wandergraph .
+      - name: Start it and wait for the page
+        run: |
+          docker run -d --name app -p 8000:8000 -e GEMINI_API_KEY=not-a-real-key wandergraph
+          curl --retry 20 --retry-delay 1 --retry-all-errors -fsS http://localhost:8000/health
+          curl -fsS http://localhost:8000/ | grep -q WanderGraph

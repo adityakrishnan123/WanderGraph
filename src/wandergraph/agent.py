@@ -372,6 +372,7 @@ class PlanningSession:
             draft = PlanDraft.model_validate(draft.model_dump() | state["locked"])
         plan, problems = check_plan(draft, self.request, self.toolbox, self.currency, self.rate)
         if plan:
+            draft, plan = self._with_right_dates(draft, plan)
             plan = self._price(plan)
             if state["locked"]:
                 self._step("The new days fit your choice")
@@ -381,14 +382,14 @@ class PlanningSession:
         if plan and self.budget and plan.costs.total > self.budget.amount:
             problems = [self._over_budget_message(plan)]
             if best is None or plan.costs.total < best.costs.total:
-                best, best_draft = plan, state["draft"]
+                best, best_draft = plan, draft
 
         if not problems:
             self._step("The plan passed every check")
             self.trace.add("draft", problems=[])
             return {
                 "plan": plan,
-                "plan_draft": state["draft"],
+                "plan_draft": draft,
                 "problems": [],
                 "status": PlanStatus.PLANNED,
             }
@@ -556,6 +557,28 @@ class PlanningSession:
 
     def _add_usage(self, usage: LLMUsage) -> None:
         self.usage += usage
+
+    def _with_right_dates(self, draft: PlanDraft, plan: TripPlan) -> tuple[PlanDraft, TripPlan]:
+        """Search again if a hotel was priced for other nights, as the LLM mixes these up."""
+        stays = [stay.model_copy() for stay in draft.stays]
+        for choice, stay in zip(stays, plan.stays, strict=True):
+            hotel = stay.hotel
+            if not hotel.is_live or (stay.check_in, stay.check_out) == (
+                hotel.check_in,
+                hotel.check_out,
+            ):
+                continue
+            self._step(f"Pricing the hotel again for {stay.check_in} to {stay.check_out}")
+            try:
+                new = self.toolbox.hotel_on_other_dates(hotel, stay.check_in, stay.check_out)
+            except DataUnavailableError:
+                continue  # the user is told that the price is for other nights
+            choice.hotel_id = new.id
+        if stays == draft.stays:
+            return draft, plan
+        new_draft = draft.model_copy(update={"stays": stays})
+        new_plan, _ = check_plan(new_draft, self.request, self.toolbox, self.currency, self.rate)
+        return (new_draft, new_plan) if new_plan else (draft, plan)
 
     def _price(self, plan: TripPlan) -> TripPlan:
         """Use sourced prices when there is real data. Sample plans keep their estimates."""

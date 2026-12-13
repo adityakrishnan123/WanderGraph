@@ -356,11 +356,23 @@ def test_no_activity_before_landing(tmp_path, day, part):
         assert "lands at 2027-01-11 06:35" in llm.briefs[1]["problems_to_fix"][0]
 
 
-def test_a_price_for_other_nights_is_a_concern(tmp_path, monkeypatch):
+@pytest.mark.parametrize("second_search_works", [True, False])
+def test_a_price_for_other_nights_is_searched_again(tmp_path, monkeypatch, second_search_works):
     other_nights = ("search_hotels", "Singapore Singapore SG 2027-01-10 2027-01-13")
     monkeypatch.setattr(f"{__name__}.CALLS", [[*CALLS[0][:2], other_nights], []])
-    result, _ = plan(tmp_path, draft())
-    assert any("but you stay from 2027-01-11" in concern for concern in result.concerns)
+
+    class Service(SerpApi):
+        def __call__(self, request):
+            if request.url.params.get("check_in_date") == "2027-01-11" and not second_search_works:
+                return httpx.Response(401)
+            return super().__call__(request)
+
+    result, _ = plan(tmp_path, draft(), service=Service())
+    warned = any("but you stay from 2027-01-11" in concern for concern in result.concerns)
+    assert warned is not second_search_works
+    hotel = result.plan.stays[0].hotel
+    assert hotel.name == "Cheap"
+    assert hotel.check_in == (date(2027, 1, 11) if second_search_works else START)
 
 
 def test_a_failed_search_never_turns_into_sample_data(tmp_path):

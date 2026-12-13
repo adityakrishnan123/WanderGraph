@@ -1,0 +1,265 @@
+{
+ "stage": "plan",
+ "steps": [
+  "Reading your request",
+  "Searching travel from Chennai to Singapore on 2027-01-10",
+  "Searching travel from Singapore to Chennai on 2027-01-13",
+  "Checking the usual weather in Singapore",
+  "Searching hotels in Singapore, 2027-01-10 to 2027-01-13",
+  "Finding real sights and restaurants",
+  "Writing the plan (attempt 1 of 3)",
+  "Pricing the hotel again for 2027-01-11 to 2027-01-13",
+  "Looking up prices: Simple restaurant meal in Singapore, Gardens by the Bay",
+  "The plan passed every check"
+ ],
+ "plan": {
+  "status": "planned",
+  "approval": "pending",
+  "summary": "A 4-day vegetarian-friendly trip to Singapore, focusing on iconic landmarks and nature, with convenient travel and comfortable accommodation.",
+  "title": "Chennai to Singapore",
+  "travelers": 2,
+  "dietary_needs": [
+   "vegetarian"
+  ],
+  "currency": "INR",
+  "costs": {
+   "travel": 62101.41,
+   "hotels": 24063.14,
+   "food": 25699.43,
+   "activities": 4855.2
+  },
+  "total": 116719.18,
+  "budget": 150000.0,
+  "travel": [
+   {
+    "mode": "flight",
+    "name": "Scoot TR 779",
+    "from": "Chennai",
+    "to": "Singapore",
+    "from_code": "MAA",
+    "to_code": "SIN",
+    "departs": "2027-01-10T23:50:00",
+    "arrives": "2027-01-11T06:35:00",
+    "exact_times": true,
+    "hours": 4.2,
+    "stops": "Direct",
+    "price": {
+     "amount": 14900.64,
+     "per": "person"
+    },
+    "link": "https://www.google.com/travel/flights?hl=en&gl=us&curr=USD&tfs=CBwQAhonEgoyMDI3LTAxLTEwagcIARIDTUFBcgcIARIDU0lOcgcIARIDWFNQQAFAAUgBcAGYAQI&tfu=EgIIAQ",
+    "options": []
+   },
+   {
+    "mode": "flight",
+    "name": "Scoot TR 778",
+    "from": "Singapore",
+    "to": "Chennai",
+    "from_code": "SIN",
+    "to_code": "MAA",
+    "departs": "2027-01-13T21:15:00",
+    "arrives": "2027-01-13T22:50:00",
+    "exact_times": true,
+    "hours": 4.1,
+    "stops": "Direct",
+    "price": {
+     "amount": 16150.07,
+     "per": "person"
+    },
+    "link": "https://www.google.com/travel/flights?hl=en&gl=us&curr=USD&tfs=CBwQAhonEgoyMDI3LTAxLTEzagcIARIDU0lOagcIARIDWFNQcgcIARIDTUFBQAFAAUgBcAGYAQI&tfu=EgIIAQ",
+    "options": []
+   }
+  ],
+  "stays": [
+   {
+    "name": "York Hotel Singapore",
+    "city": "Singapore",
+    "check_in": "2027-01-11",
+    "check_out": "2027-01-13",
+    "nights": 2,
+    "price": {
+     "amount": 12031.57,
+     "per": "night"
+    },
+    "details": [
+     "Rated 4.2 of 5 from 3,182 reviews",
+     "2.5 km from the centre"
+    ],
+    "link": "https://www.google.com/travel/search?q=hotels+in+Singapore%2C+Singapore&hl=en&gl=us",
+    "options": []
+   }
+  ],
+  "days": [
+   {
+    "day": 1,
+    "date": "2027-01-10",
+    "city": "Chennai",
+    "items": [
+     {
+      "time": "evening",
+      "kind": "travel",
+      "place": "",
+      "text": "Depart from Chennai on flight to Singapore.",
+      "options": []
+     }
+    ]
+   },
+   {
+    "day": 2,
+    "date": "2027-01-11",
+    "city": "Singapore",
+    "items": [
+     {
+      "time": "morning",
+      "kind": "travel",
+      "place": "",
+      "text": "Arrive in Singapore and check into the hotel.",
+      "options": []
+     },
+     {
+      "time": "afternoon",
+      "kind": "activity",
+      "place": "Merlion Park",
+      "text": "Visit the iconic Merlion statue and enjoy the waterfront views.",
+      "options": []
+     },
+     {
+      "time": "evening",
+      "kind": "activity",
+      "place": "Gardens by the Bay",
+      "text": "Explore the gardens and watch the evening light show.",
+      "options": []
+     }
+    ]
+   },
+   {
+    "day": 3,
+    "date": "2027-01-12",
+    "city": "Singapore",
+    "items": [
+     {
+      "time": "morning",
+      "kind": "activity",
+      "place": "Fort Canning Park",
+      "text": "Walk through the historic park and visit Fort Gate.",
+      "options": []
+     },
+     {
+      "time": "afternoon",
+      "kind": "activity",
+      "place": "The Helix Bridge",
+      "text": "Walk across the architectural landmark bridge.",
+      "options": []
+     },
+     {
+      "time": "evening",
+      "kind": "activity",
+      "place": "Boat Quay",
+      "text": "Enjoy a stroll along the historic quay area.",
+      "options": []
+     }
+    ]
+   },
+   {
+    "day": 4,
+    "date": "2027-01-13",
+    "city": "Singapore",
+    "items": [
+     {
+      "time": "morning",
+      "kind": "activity",
+      "place": "East Coast Park",
+      "text": "Relax by the beach and enjoy the coastal breeze.",
+      "options": []
+     },
+     {
+      "time": "afternoon",
+      "kind": "meal",
+      "place": "Saravanaa Bhavan",
+      "text": "Enjoy a final vegetarian meal before heading to the airport.",
+      "options": []
+     },
+     {
+      "time": "evening",
+      "kind": "travel",
+      "place": "",
+      "text": "Depart from Singapore on flight to Chennai.",
+      "options": []
+     }
+    ]
+   }
+  ],
+  "sources": [
+   {
+    "label": "Simple restaurant meal in Singapore",
+    "sources": [
+     {
+      "amount": 15.0,
+      "currency": "SGD",
+      "quote": "Meal at an Inexpensive Restaurant, S$15.00",
+      "site": "numbeo.com",
+      "link": "https://www.numbeo.com/cost-of-living/country_result.jsp?country=Singapore",
+      "official": false,
+      "used": true
+     }
+    ]
+   },
+   {
+    "label": "Gardens by the Bay",
+    "sources": [
+     {
+      "amount": 34.0,
+      "currency": "SGD",
+      "quote": "Adult. $34",
+      "site": "gardensbythebay.com.sg",
+      "link": "https://www.gardensbythebay.com.sg/en/things-to-do/attractions/flower-dome.html",
+      "official": true,
+      "used": true
+     },
+     {
+      "amount": 46.0,
+      "currency": "SGD",
+      "quote": "Cloud Forest and Flower Dome cost S$46 for adults",
+      "site": "singapore-tickets.com",
+      "link": "https://www.singapore-tickets.com/gardens-by-the-bay-tickets/",
+      "official": false,
+      "used": false
+     },
+     {
+      "amount": 14.0,
+      "currency": "SGD",
+      "quote": "Starts from S$14.00",
+      "site": "traveloka.com",
+      "link": "https://www.traveloka.com/en-sg/activities/singapore/product/gardens-by-the-bay-5030931490063",
+      "official": false,
+      "used": false
+     }
+    ]
+   }
+  ],
+  "concerns": [],
+  "notes": [
+   "Flights and hotels are real results from Google, checked in the last 12 hours. Prices change, so confirm them before you book.",
+   "Fares are separate one-way tickets. A return ticket may be cheaper.",
+   "Train and bus times come from timetables on Google Maps. Check that the service runs on your date. Their fares are typical for the route, not for one departure or class.",
+   "Hotel prices are for a room for two, and taxes may be extra.",
+   "Food is counted as 3 simple restaurant meals a day. Ticket, meal and fare prices come from the web pages listed. Places open 24 hours are counted as free. Entry can cost more for foreign visitors."
+  ],
+  "notice": "",
+  "revisions_left": 3
+ },
+ "work": {
+  "llm_calls": 7,
+  "tokens": 15515,
+  "usd": 0.006,
+  "llm_seconds": 22.84,
+  "searches": 8,
+  "saved_searches": 0,
+  "tool_calls": 4,
+  "tool_errors": 0,
+  "drafts": 1,
+  "rejected_drafts": 0
+ },
+ "error": "",
+ "saved_on": "14 December 2026"
+}

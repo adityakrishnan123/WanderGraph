@@ -225,6 +225,15 @@ def last_day_on_sale(today: date) -> date:
     return today + timedelta(days=DAYS_ON_SALE)
 
 
+def start_date_problem(start: date, duration_days: int, today: date) -> str:
+    """Why real prices can't be searched for this date, or "" if they can."""
+    if start <= today:
+        return "Real flights can only be searched from tomorrow on."
+    if start + timedelta(days=duration_days - 1) > last_day_on_sale(today):
+        return f"Flights are only on sale until about {last_day_on_sale(today)}."
+    return ""
+
+
 def _read_flights(
     data: dict, origin: City, destination: City, travelers: int
 ) -> list[FlightOption]:

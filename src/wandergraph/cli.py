@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from wandergraph.agent import AgentLLM, PlanningSession, PlanResult, PlanStatus
 from wandergraph.choices import Choice, ChoiceGroup
 from wandergraph.config import Settings, get_settings
-from wandergraph.google_travel import last_day_on_sale
+from wandergraph.google_travel import start_date_problem
 from wandergraph.intake import MessageTooLongError, run_intake
 from wandergraph.live_data import new_client
 from wandergraph.llm import LLMUnavailableError
@@ -110,11 +110,8 @@ def _with_exact_date(trip: TripRequest, today: date | None = None) -> TripReques
     start = trip.start_date
     while True:
         if start:
-            end = start + timedelta(days=trip.duration_days - 1)
-            if start <= today:
-                print("Real flights can only be searched from tomorrow on.")
-            elif end > last_day_on_sale(today):
-                print(f"Flights are only on sale until about {last_day_on_sale(today)}.")
+            if problem := start_date_problem(start, trip.duration_days, today):
+                print(problem)
             else:
                 month = start.strftime("%Y-%m")
                 return trip.model_copy(update={"start_date": start, "travel_month": month})

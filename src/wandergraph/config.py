@@ -44,6 +44,10 @@ class Settings(BaseSettings):
     max_llm_calls_per_trip: int = 30
     max_tokens_per_trip: int = 40_000  # a typical trip uses about 8,000
 
+    # For the web page, so that visitors can't use up the free plans.
+    max_trips_per_day: int = 20
+    max_trips_per_visitor_per_hour: int = 5
+
     @model_validator(mode="after")
     def _has_key(self) -> Self:
         if not self.api_key:
