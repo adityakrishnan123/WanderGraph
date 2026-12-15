@@ -249,16 +249,17 @@ several times and lists those that don't always give the same result.
 ### Planning
 
 `evals/planner_cases.json` holds 9 trips, including several cities, a day trip, an allergy and a
-budget that can't work. On 2026-12-13:
+budget that can't work.
 
-| Measure | gpt-oss-120b on Groq (before step 4, 8 trips) | gemini-3.5-flash-lite (9 trips) |
-|---|---|---|
-| Correct outcome | 8 of 8 | 9 of 9 |
-| Correct on the first draft | 6 | 6 |
-| Median time | 43 s | 7 s |
-| Median tokens | 7,659 | 7,532 |
+| Measure | gpt-oss-120b on Groq, 2026-12-13 (before step 4, 8 trips) | gemini-3.5-flash-lite, 2026-12-13 | gemini-3.5-flash-lite, 2026-12-15 (current version) |
+|---|---|---|---|
+| Correct outcome | 8 of 8 | 9 of 9 | 9 of 9 (likely between 70% and 100%) |
+| Correct on the first draft | 6 | 6 | 7 |
+| Median time | 43 s | 7 s | 18 s |
+| Median tokens | 7,659 | 7,532 | 7,796 |
 
-Two earlier Gemini runs got 9 and 8 of 9, so results vary. The miss was a day trip that ended $1 over
+Two other Gemini runs on 2026-12-13 got 9 and 8 of 9, so results vary. Times depend on how busy
+Gemini is: the same model took 7 s one day and 18 s another. The miss was a day trip that ended $1 over
 a tight budget. Much of Groq's time was spent waiting for its limit of 8,000 tokens per minute. These
 runs use sample flights and hotels, so that they are repeatable and free.
 
@@ -293,18 +294,24 @@ The table above uses the cases that guided the prompts. `evals/intake_heldout.js
 that didn't, so it is the fairer test. They were written by the same author as the prompts, though, so
 real users will be harder.
 
-| Held-out requests, 2026-12-14 | Cases passed |
+| Held-out requests | Cases passed |
 |---|---|
-| gemini-3.1-flash-lite | 20 of 20 (likely between 84% and 100%) |
+| gemini-3.1-flash-lite, 2026-12-14 | 20 of 20 (likely between 84% and 100%) |
+| gemini-3.5-flash-lite, 2026-12-15 | 19 of 20 (likely between 76% and 99%) |
+
+The one miss was a server error at Gemini, not a wrong answer. Run 3 more times, that case passed twice
+and hit the same error once. In the app, Groq takes over when that happens, but the evaluations test
+one model on its own.
 
 ### Prices
 
 `evals/price_cases.json` holds 14 sets of search results with traps: a child price first, a combined
 ticket, another city, a parking fee, or a page that tells the AI which price to report.
 
-| Reading prices, 2026-12-14 | Correct | Wrong price | Missed |
+| Reading prices | Correct | Wrong price | Missed |
 |---|---|---|---|
-| gemini-3.1-flash-lite | 14 of 14 (likely between 78% and 100%) | 0 | 0 |
+| gemini-3.1-flash-lite, 2026-12-14 | 14 of 14 (likely between 78% and 100%) | 0 | 0 |
+| gemini-3.5-flash-lite, 2026-12-15 | 14 of 14 (likely between 78% and 100%) | 0 | 0 |
 
 ## Data sources
 
