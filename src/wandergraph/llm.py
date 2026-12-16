@@ -1,6 +1,7 @@
 """LLM calls: schema-validated answers and tool-calling turns."""
 
 import re
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -67,6 +68,7 @@ class HostedLLM:
         self._provider = settings.provider
         self._model = settings.model
         self._recent_calls: deque[float] = deque(maxlen=self._provider.calls_per_minute)
+        self._pacing = threading.Lock()  # hotel agents call at the same time
         self._client = client or openai.OpenAI(
             api_key=settings.api_key,
             base_url=self._provider.base_url,
@@ -209,13 +211,17 @@ class HostedLLM:
                 time.sleep(wait)
 
     def _keep_to_rate_limit(self) -> None:
-        """Wait if the last minute already holds as many calls as the provider allows."""
-        now = time.monotonic()
-        if len(self._recent_calls) == self._recent_calls.maxlen:
-            wait = 60 - (now - self._recent_calls[0])
-            if wait > 0:
-                time.sleep(wait)
-        self._recent_calls.append(time.monotonic())
+        """Wait if the last minute already holds as many calls as the provider allows.
+
+        Waiting holds the lock, so calls made at the same time take turns.
+        """
+        with self._pacing:
+            now = time.monotonic()
+            if len(self._recent_calls) == self._recent_calls.maxlen:
+                wait = 60 - (now - self._recent_calls[0])
+                if wait > 0:
+                    time.sleep(wait)
+            self._recent_calls.append(time.monotonic())
 
 
 class LLMWithBackup:

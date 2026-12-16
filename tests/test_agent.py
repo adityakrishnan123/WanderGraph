@@ -1,6 +1,7 @@
 """Run the whole agent graph offline, with a scripted LLM and fake web services."""
 
 import json
+import threading
 from datetime import date
 from decimal import Decimal
 
@@ -8,7 +9,13 @@ import httpx
 import pytest
 
 from wandergraph import live_data
-from wandergraph.agent import MAX_PLAN_ATTEMPTS, MAX_RESEARCH_TURNS, PlanStatus, plan_trip
+from wandergraph.agent import (
+    MAX_PLAN_ATTEMPTS,
+    MAX_STAY_TURNS,
+    MAX_TRAVEL_TURNS,
+    PlanStatus,
+    plan_trip,
+)
 from wandergraph.cli import format_result
 from wandergraph.llm import LLMOutputError
 from wandergraph.planning import PlanDraft
@@ -80,17 +87,36 @@ def item(kind, description, cost) -> dict:
 
 
 class ScriptedLLM:
-    """Replays research turns and drafts. The last of each repeats for as long as needed."""
+    """Replays research turns and drafts. The last of each repeats for as long as needed.
 
-    def __init__(self, turns, drafts=()):
-        self.turns = list(turns)
+    Each turn's calls go to the agent offered that tool: the travel agent or a hotel agent. A
+    turn left empty by this is skipped, unless it was empty to begin with, which means "done".
+    Hotel agents for different destinations can be given their own turns with `stays`.
+    """
+
+    def __init__(self, turns, drafts=(), stays=None):
+        self.scripts = {
+            tool: _calls_to(tool, turns) for tool in ("search_flights", "search_hotels")
+        }
+        self.stays = {name: list(script) for name, script in (stays or {}).items()}
         self.drafts = list(drafts)
-        self.chats = []
+        self.chats = []  # every agent's, in order
+        self.stay_chats = []
+        self.tools_seen = []
         self.briefs = []
+        self._lock = threading.Lock()
 
     def chat(self, messages, tools):
-        self.chats.append(messages)
-        turn = self.turns.pop(0) if len(self.turns) > 1 else self.turns[0]
+        (tool,) = [spec["function"]["name"] for spec in tools]
+        with self._lock:
+            self.chats.append(list(messages))  # the hotel agents add to theirs
+            self.tools_seen.append(tools)
+            script = self.scripts[tool]
+            if tool == "search_hotels":
+                self.stay_chats.append(list(messages))
+                destination = json.loads(messages[1]["content"])["destination"]
+                script = self.stays.get(destination, script)
+            turn = script.pop(0) if len(script) > 1 else script[0]
         reply = {"role": "assistant", "content": "" if turn else "done"}
         if turn:
             reply["tool_calls"] = [tool_call(i, *call) for i, call in enumerate(turn)]
@@ -102,6 +128,15 @@ class ScriptedLLM:
         if isinstance(reply, Exception):
             raise reply
         return reply, LLMUsage(attempts=1)
+
+
+def _calls_to(tool, turns) -> list[list]:
+    script = []
+    for turn in turns:
+        calls = [call for call in turn if call[0] == tool]
+        if calls or not turn:
+            script.append(calls)
+    return script or [[]]
 
 
 def tool_call(number, name, values) -> dict:
@@ -142,7 +177,7 @@ def test_plans_a_trip():
     result = run(llm)
 
     assert result.status is PlanStatus.PLANNED
-    assert result.usage.attempts == 3
+    assert result.usage.attempts == 4  # travel 2, hotels 1, plan 1
     assert llm.briefs[0]["weather"][0]["rainy_days"] == 1
     text = format_result(result)
     assert "DAY 3 (Thu 03 Jun): Denpasar" in text
@@ -176,16 +211,69 @@ def test_tool_errors_are_returned_to_the_agent():
         [[("search_hotels", "Bali Bali ID 2027-06-01 2027-06-03")], *RESEARCHED], [draft()]
     )
     assert run(llm).status is PlanStatus.PLANNED
-    assert "use its main city" in llm.chats[1][-1]["content"]
+    assert "use its main city" in llm.stay_chats[1][-1]["content"]
 
 
-def test_research_stops_at_its_limit():
+def test_travel_agent_stops_at_its_limit():
     llm = ScriptedLLM([[OUT]])
     result = run(llm)
     assert result.status is PlanStatus.FAILED
-    assert len(llm.chats) == MAX_RESEARCH_TURNS
-    assert "Couldn't find hotels for Bali." in result.problems
+    assert len(llm.chats) == MAX_TRAVEL_TURNS
+    assert "Couldn't find flights back to Mumbai on 2027-06-03." in result.problems
     assert "couldn't plan" in format_result(result)
+
+
+def test_hotel_agent_stops_at_its_limit():
+    llm = ScriptedLLM([[OUT, BACK], []], stays={"Bali": [[]]})
+    result = run(llm)
+    assert result.status is PlanStatus.FAILED
+    assert len(llm.stay_chats) == MAX_STAY_TURNS
+    assert "hotels for Bali" in llm.stay_chats[1][-1]["content"]
+    assert "Couldn't find hotels for Bali." in result.problems
+
+
+def test_hotels_are_searched_after_the_travel():
+    llm = ScriptedLLM(RESEARCHED, [draft()])
+    run(llm)
+    travel = json.loads(llm.stay_chats[0][1]["content"])["travel_found"]
+    assert {leg["id"] for leg in travel} == {"F1", "F2", "F3", "F4"}
+    assert [spec["function"]["name"] for spec in llm.tools_seen[0]] == ["search_flights"]
+
+
+class BarrierLLM(ScriptedLLM):
+    """Hotel agents wait for each other, so this only finishes if they run at the same time."""
+
+    def __init__(self, *args, agents, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.barrier = threading.Barrier(agents, timeout=5)
+        self.waited = set()
+
+    def chat(self, messages, tools):
+        if tools[0]["function"]["name"] == "search_hotels":
+            destination = json.loads(messages[1]["content"])["destination"]
+            if destination not in self.waited:
+                self.waited.add(destination)
+                self.barrier.wait()  # raises BrokenBarrierError if the agents run one by one
+        return super().chat(messages, tools)
+
+
+def test_hotel_agents_run_at_the_same_time():
+    trip = request(destinations=["Bali", "Singapore"], duration_days=5)
+    middle = ("search_flights", "Denpasar ID Singapore SG 2027-06-03")
+    back = ("search_flights", "Singapore SG Mumbai IN 2027-06-05")
+    stays = {
+        "Bali": [[("search_hotels", "Bali Denpasar ID 2027-06-01 2027-06-03")], []],
+        "Singapore": [[("search_hotels", "Singapore Singapore SG 2027-06-03 2027-06-05")], []],
+    }
+    llm = BarrierLLM([[OUT, middle, back], []], [draft()], stays=stays, agents=2)
+    result = run(llm, trip)
+
+    assert llm.waited == {"Bali", "Singapore"}
+    hotels = llm.briefs[0]["hotels"]
+    assert {hotel["destination"] for hotel in hotels} == {"Bali", "Singapore"}
+    assert len({hotel["id"] for hotel in hotels}) == 6  # no id was given out twice
+    assert {w["city"] for w in llm.briefs[0]["weather"]} == {"Denpasar, ID", "Singapore, SG"}
+    assert "Hotel agents: searching Bali and Singapore at the same time" in result.steps
 
 
 def test_invalid_plan_is_sent_back_with_the_reason():
@@ -248,8 +336,9 @@ def test_day_trip_needs_no_hotel():
     assert run(llm, trip).status is PlanStatus.PLANNED
 
 
-def test_weather_the_agent_skipped_is_added():
-    """The live agent skipped weather in 5 of 8 trips."""
+def test_weather_is_looked_up_in_code():
+    """The live agent skipped weather in 5 of 8 trips, so code looks it up instead."""
     llm = ScriptedLLM([[OUT, BACK, HOTELS], []], [draft()])
-    run(llm)
+    result = run(llm)
     assert [weather["city"] for weather in llm.briefs[0]["weather"]] == ["Denpasar, ID"]
+    assert "Checked the usual weather in Denpasar, ID" in result.steps

@@ -1,9 +1,14 @@
-"""The tools the research agent may call.
+"""The tools the research agents may call.
 
 Errors are returned to the LLM as data, so it can correct itself. Everything found is kept
 here, so later stages use the real results instead of the LLM's retelling of them.
+
+The hotel agents run at the same time, so whatever they share is changed under a lock. The
+searches themselves run outside it, so that they can overlap.
 """
 
+import threading
+from collections.abc import Collection
 from datetime import date, time, timedelta
 
 import httpx
@@ -88,13 +93,15 @@ class Toolbox:
         self._client = client
         self._today = today
         self._finished: dict[tuple[str, str], dict] = {}
+        self._lock = threading.RLock()
         self._tools = {
             "search_flights": (SearchFlights, self._search_flights),
             "search_hotels": (SearchHotels, self._search_hotels),
             "get_weather": (GetWeather, self._get_weather),
         }
 
-    def specs(self) -> list[dict]:
+    def specs(self, names: Collection[str] | None = None) -> list[dict]:
+        """The tools an agent is offered: all of them, or only those named."""
         return [
             {
                 "type": "function",
@@ -105,12 +112,14 @@ class Toolbox:
                 },
             }
             for name, (model, _) in self._tools.items()
+            if names is None or name in names
         ]
 
-    def run(self, name: str, arguments: str) -> dict:
+    def run(self, name: str, arguments: str, allowed: Collection[str] | None = None) -> dict:
         """Run one tool call. This never raises for bad input or a failed service."""
-        if name not in self._tools:
-            return {"error": f"There is no tool called {name}. Use: {', '.join(self._tools)}."}
+        usable = [tool for tool in self._tools if allowed is None or tool in allowed]
+        if name not in usable:
+            return {"error": f"There is no tool called {name}. Use: {', '.join(usable)}."}
         model, function = self._tools[name]
         try:
             parsed = model.model_validate_json(arguments)
@@ -121,14 +130,18 @@ class Toolbox:
             return {"error": f"Invalid arguments: {details}"}
 
         key = (name, parsed.model_dump_json().casefold())
-        if key not in self._finished:
-            try:
-                self._finished[key] = function(parsed)
-            except (ToolError, DataUnavailableError) as error:
+        with self._lock:
+            if key in self._finished:
+                return self._finished[key]
+        try:
+            result = function(parsed)
+        except (ToolError, DataUnavailableError) as error:
+            with self._lock:
                 if isinstance(error, DataUnavailableError) and str(error) not in self.failures:
                     self.failures.append(str(error))
-                return {"error": str(error)}  # not saved, so the same call can be retried
-        return self._finished[key]
+            return {"error": str(error)}  # not saved, so the same call can be retried
+        with self._lock:
+            return self._finished.setdefault(key, result)
 
     @property
     def home(self) -> City | None:
@@ -154,20 +167,34 @@ class Toolbox:
 
     def missing(self) -> list[str]:
         """What must still be found before a plan is possible."""
+        return self.missing_travel() + self.missing_hotels()
+
+    def missing_travel(self) -> list[str]:
         gaps = []
         if not self.flights_out():
             gaps.append(f"flights leaving {self._request.origin} on {self.start}")
         if not self.flights_back():
             gaps.append(f"flights back to {self._request.origin} on {self.end}")
-        if self._request.duration_days > 1:
-            covered = {hotel.destination for hotel in self.hotels.values()}
-            gaps += [f"hotels for {d}" for d in self._request.destinations if d not in covered]
         return gaps
 
-    def add_missing_weather(self) -> list[str]:
-        """Look up weather the agent skipped, and return the cities that were added."""
+    def missing_hotels(self, destination: str | None = None) -> list[str]:
+        """Destinations without a hotel, or only the one named."""
+        if self._request.duration_days == 1:
+            return []
+        with self._lock:
+            covered = {hotel.destination for hotel in self.hotels.values()}
+        wanted = [destination] if destination else self._request.destinations
+        return [f"hotels for {d}" for d in wanted if d not in covered]
+
+    def add_missing_weather(self, destination: str | None = None) -> list[str]:
+        """Look up weather for cities with a hotel, or only those for one destination.
+
+        Returns the cities that were added.
+        """
+        with self._lock:
+            hotels = [h for h in self.hotels.values() if destination in (None, h.destination)]
         added = []
-        for city in {hotel.city.id: hotel.city for hotel in self.hotels.values()}.values():
+        for city in {hotel.city.id: hotel.city for hotel in hotels}.values():
             if city.id in self.weather:
                 continue
             try:
@@ -247,9 +274,10 @@ class Toolbox:
                 f"No flights from {origin.label} to {destination.label} on {args.travel_date}. "
                 "Try a larger city nearby."
             )
-        for flight in found:
-            flight.id = f"F{len(self.flights) + 1}"
-            self.flights[flight.id] = flight
+        with self._lock:
+            for flight in found:
+                flight.id = f"F{len(self.flights) + 1}"
+                self.flights[flight.id] = flight
         return {"options": [describe_flight(flight) for flight in found]}
 
     def _search_hotels(self, args: SearchHotels) -> dict:
@@ -273,10 +301,11 @@ class Toolbox:
         return {"options": [describe_hotel(hotel) for hotel in found if not hotel.is_extra]}
 
     def _keep_hotels(self, found: list[HotelOption], destination: str) -> None:
-        for hotel in sorted(found, key=lambda h: h.is_extra):
-            hotel.id = f"H{len(self.hotels) + 1}"
-            hotel.destination = destination
-            self.hotels[hotel.id] = hotel
+        with self._lock:
+            for hotel in sorted(found, key=lambda h: h.is_extra):
+                hotel.id = f"H{len(self.hotels) + 1}"
+                hotel.destination = destination
+                self.hotels[hotel.id] = hotel
 
     def hotel_on_other_dates(
         self, hotel: HotelOption, check_in: date, check_out: date

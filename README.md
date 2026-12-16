@@ -88,7 +88,11 @@ The LLM only copies facts out of the message. Code does the rest:
 ## How planning works
 
 ```text
-TripRequest -> research agent <-> tools     the LLM picks each tool call
+TripRequest -> travel agent <-> tools       the LLM finds flights, trains and buses for every leg
+                    |
+                    +-> hotel agent (per destination, all at once) + weather lookup in code
+                    v
+                 gather                     code checks every destination has a hotel
                     |
                     v
                planning agent <-> checks    the LLM drafts, code accepts or sends it back
@@ -97,13 +101,19 @@ TripRequest -> research agent <-> tools     the LLM picks each tool call
                 TripPlan -> pause for a person -> approved, cancelled, or back to planning
 ```
 
-- **Two LLM agents, one code reviewer.** The research agent calls `search_flights`,
-  `search_hotels` and `get_weather`. The planning agent writes the itinerary. The reviewer is plain
+- **Three kinds of LLM agent, one code reviewer.** The travel agent calls `search_flights`. Then
+  one hotel agent per destination calls `search_hotels`, and they run at the same time. Each agent
+  is only offered its own tool. The planning agent writes the itinerary. The reviewer is plain
   code, because routes, nights and budgets have exact answers.
+- **Why hotels come second:** check-in is the day the travel there arrives, so hotel agents need
+  the travel first. A hotel agent stops as soon as its hotels are found.
+- **Cost of splitting the work:** in tests on Gemini, trips took about as long as with one research
+  agent, but used 1 or 2 more LLM calls on trips with several destinations.
+- **Weather** is looked up by code for each hotel's city, as the agent used to skip it.
 - **Recovery:** temporary network failures are retried. Tool errors go back to the agent so it can
   correct itself. Rejected plans go back with the reason.
-- **Stopping:** at most 8 research turns and 3 drafts. If the budget can't cover even the cheapest
-  options, it says so instead of trying again.
+- **Stopping:** at most 8 travel turns, 4 turns per hotel agent and 3 drafts. If the budget can't
+  cover even the cheapest options, it says so instead of trying again.
 - **Currency** is converted in code, so the LLM never does budget maths.
 
 ## Real travel data

@@ -1,6 +1,12 @@
 """The planning agents, connected with LangGraph.
 
-    research <-> tools      The LLM decides which tool to call next.
+    travel <-> tools        The travel agent finds flights, trains and buses for every leg.
+        |
+        +--> stay  (one per destination, at the same time)
+        +--> stay           Each hotel agent finds hotels for the dates the travel allows,
+        |                   then code looks up the weather there.
+        v
+     gather                 Code checks that every destination has a hotel.
         |
         v
       plan <-> check        The LLM drafts a plan. Code checks it and sends it back if needed.
@@ -8,10 +14,12 @@
         |        v
         +---- review        The graph pauses until a person approves, asks for changes or cancels.
 
+Hotels can't be searched before the travel, as check-in is the day the travel there arrives.
 Every loop has a limit, so a run always ends. No plan is approved without a person.
 """
 
 import json
+import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import date, timedelta
@@ -23,7 +31,7 @@ import httpx
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+from langgraph.types import Command, Send, interrupt
 from pydantic import BaseModel, Field
 
 from wandergraph.choices import Choice, ChoiceGroup, find_choices, swap
@@ -53,23 +61,36 @@ from wandergraph.tools import Toolbox, describe_flight, describe_hotel
 from wandergraph.tracing import Trace
 from wandergraph.travel_options import TravelProvider
 
-MAX_RESEARCH_TURNS = 8
+MAX_TRAVEL_TURNS = 8
+MAX_STAY_TURNS = 4
 MAX_CALLS_PER_TURN = 8
 MAX_PLAN_ATTEMPTS = 3
 
-RESEARCH_PROMPT = """\
-You research trips by calling tools. You do not write the plan.
+TRAVEL_TOOLS = ("search_flights",)
+STAY_TOOLS = ("search_hotels",)
 
-Find everything needed for the trip below, then reply "done" without calling a tool:
-1. Flights for every leg: origin to the first destination, between destinations, and back to the
-   origin. The first leg leaves on start_date and the last one on end_date.
-2. Hotels for every destination. Search these after seeing the flights: check in on the day the
-   flight there arrives, which can be the day after it leaves, and check out when the next leaves.
-3. Typical weather for every destination.
+TRAVEL_PROMPT = """\
+You find the travel for a trip by calling tools. You do not book hotels or write the plan.
+
+Search every leg: origin to the first destination, between destinations in order, and back to the
+origin. The first leg leaves on start_date and the last one on end_date. Split the days between
+destinations sensibly. When every leg is found, reply "done" without calling a tool.
 
 Call several tools at once when you can. Tools need a city and its country code. If a destination
 is a country, region or island, pick its best base city. If a tool returns an error, fix the
 arguments and try again. If it still fails, move on.
+"""
+
+STAY_PROMPT = """\
+You find hotels for one destination of a trip by calling tools. You do not write the plan.
+
+The travel has already been found. Check in on the day the travel to your destination arrives,
+which can be the day after it leaves, and check out on the day the next leg leaves from there.
+If there are several options for a leg, use the dates of the cheapest. If the destination is a
+country, region or island, search in the city the travel arrives in.
+
+Search only for your destination. When you have hotels, reply "done" without calling a tool. If a
+tool returns an error, fix the arguments and try again.
 """
 
 PLAN_PROMPT = """\
@@ -145,8 +166,8 @@ class SavedPlace(BaseModel):
 
 
 class AgentState(TypedDict):
-    messages: list[dict]
-    research_turns: int
+    messages: list[dict]  # the travel agent's conversation
+    travel_turns: int
     plan_attempts: int
     draft: PlanDraft | None
     plan: TripPlan | None  # the cheapest valid plan so far
@@ -194,6 +215,7 @@ class PlanningSession:
         self.client = client
         self.on_step = on_step
         self.usage = LLMUsage()
+        self._lock = threading.Lock()  # the hotel agents add usage and steps at the same time
         self.prices: dict[str, PricedItem] = {}  # every price looked up so far
         finder = None
         if provider.is_live:
@@ -224,10 +246,10 @@ class PlanningSession:
         self._load_exchange_rate()
         start: AgentState = {
             "messages": [
-                {"role": "system", "content": RESEARCH_PROMPT},
+                {"role": "system", "content": TRAVEL_PROMPT},
                 {"role": "user", "content": json.dumps(self._trip(), ensure_ascii=False)},
             ],
-            "research_turns": 0,
+            "travel_turns": 0,
             "plan_attempts": 0,
             "draft": None,
             "plan": None,
@@ -301,17 +323,21 @@ class PlanningSession:
 
     def _graph(self) -> Any:
         graph = StateGraph(AgentState)
-        graph.add_node("research", self._research)
+        graph.add_node("travel", self._travel)
         graph.add_node("tools", self._use_tools)
+        graph.add_node("stay", self._stay)
+        graph.add_node("gather", self._gather)
         graph.add_node("plan", self._plan)
         graph.add_node("check", self._check)
         graph.add_node("ready", self._ready)
         graph.add_node("review", self._review)
-        graph.add_edge(START, "research")
+        graph.add_edge(START, "travel")
         graph.add_conditional_edges(
-            "research", self._after_research, ["tools", "research", "plan", END]
+            "travel", self._after_travel, ["tools", "travel", "stay", "gather", END]
         )
-        graph.add_conditional_edges("tools", self._after_tools, ["research", "plan", END])
+        graph.add_conditional_edges("tools", self._after_tools, ["travel", "stay", "gather", END])
+        graph.add_edge("stay", "gather")
+        graph.add_conditional_edges("gather", _unless_finished("plan"), ["plan", END])
         graph.add_conditional_edges("plan", _unless_finished("check"), ["check", "ready", END])
         graph.add_conditional_edges("check", _unless_finished("plan"), ["plan", "ready", END])
         graph.add_edge("ready", "review")
@@ -324,38 +350,92 @@ class PlanningSession:
 
     # Nodes
 
-    def _research(self, state: AgentState) -> dict:
-        turns = state["research_turns"] + 1
+    def _travel(self, state: AgentState) -> dict:
+        """The travel agent: one turn of finding flights, trains and buses."""
+        turns = state["travel_turns"] + 1
+        if turns == 1:
+            self._step("Travel agent: finding every leg of the trip")
         try:
-            reply, usage = self.llm.chat(state["messages"], self.toolbox.specs())
+            reply, usage = self.llm.chat(state["messages"], self.toolbox.specs(TRAVEL_TOOLS))
         except LLMOutputError as error:
-            self.usage += error.usage
+            self._add_usage(error.usage)
             return {"status": PlanStatus.FAILED, "problems": ["The research could not be done."]}
-        self.usage += usage
+        self._add_usage(usage)
         messages = [*state["messages"], reply]
-        update = {"messages": messages, "research_turns": turns}
+        update = {"messages": messages, "travel_turns": turns}
         if reply.get("tool_calls"):
             return update
 
-        gaps = self.toolbox.missing()
+        gaps = self.toolbox.missing_travel()
         if not gaps:
             return update
-        if turns >= MAX_RESEARCH_TURNS:
+        if turns >= MAX_TRAVEL_TURNS:
             return update | self._research_failed(gaps)
         self._step(f"Research is missing {', '.join(gaps)}, so the agent must continue")
-        reminder = f"You are not done. Still missing: {'; '.join(gaps)}. Call the tools for these."
-        messages.append({"role": "user", "content": reminder})
+        messages.append(_reminder(gaps))
         return update
 
     def _use_tools(self, state: AgentState) -> dict:
-        messages = list(state["messages"])
-        for number, call in enumerate(messages[-1]["tool_calls"], start=1):
+        messages = [*state["messages"], *self._run_calls(state["messages"][-1], TRAVEL_TOOLS)]
+        update = {"messages": messages}
+        if state["travel_turns"] >= MAX_TRAVEL_TURNS and (gaps := self.toolbox.missing_travel()):
+            update |= self._research_failed(gaps)
+        return update
+
+    def _stay(self, task: dict) -> dict:
+        """A hotel agent for one destination. Several run at once, each with its own messages.
+
+        It writes nothing to the shared state: what it finds is kept in the toolbox.
+        """
+        destination = task["destination"]
+        brief = {
+            "destination": destination,
+            "start_date": str(self.toolbox.start),
+            "end_date": str(self.toolbox.end),
+            "travelers": self.request.travelers,
+            "travel_found": [describe_flight(f) for f in self.toolbox.flights.values()],
+        }
+        messages = [
+            {"role": "system", "content": STAY_PROMPT},
+            {"role": "user", "content": json.dumps(brief, ensure_ascii=False)},
+        ]
+        for _ in range(MAX_STAY_TURNS):
+            try:
+                reply, usage = self.llm.chat(messages, self.toolbox.specs(STAY_TOOLS))
+            except LLMOutputError as error:
+                self._add_usage(error.usage)
+                break
+            self._add_usage(usage)
+            messages.append(reply)
+            if reply.get("tool_calls"):
+                messages += self._run_calls(reply, STAY_TOOLS)
+            if not (gaps := self.toolbox.missing_hotels(destination)):
+                break  # found, so there is no need to wait for the agent to say so
+            if not reply.get("tool_calls"):
+                messages.append(_reminder(gaps))
+
+        if added := self.toolbox.add_missing_weather(destination):
+            self._step(f"Checked the usual weather in {'; '.join(added)}")
+        return {}
+
+    def _gather(self, state: AgentState) -> dict:
+        """Wait for every hotel agent, then check that nothing is missing."""
+        if gaps := self.toolbox.missing_hotels():
+            return self._research_failed(gaps)
+        if added := self.toolbox.add_missing_weather():
+            self._step(f"Added weather the agents skipped: {'; '.join(added)}")
+        return {}
+
+    def _run_calls(self, reply: dict, allowed: Sequence[str]) -> list[dict]:
+        """Run an agent's tool calls, and return the results as messages for it."""
+        results = []
+        for number, call in enumerate(reply["tool_calls"], start=1):
             name, arguments = call["function"]["name"], call["function"]["arguments"]
             if number > MAX_CALLS_PER_TURN:
                 result = {"error": "Too many calls at once. Ask again in the next turn."}
             else:
                 started = time.perf_counter()
-                result = self.toolbox.run(name, arguments)
+                result = self.toolbox.run(name, arguments, allowed)
                 self.trace.add(
                     "tool",
                     name=name,
@@ -364,18 +444,13 @@ class PlanningSession:
                 )
             error = f" -> {result['error']}" if "error" in result else ""
             self._step(f"{name} {arguments}{error}")
-            messages.append(
+            results.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)}
             )
-        update = {"messages": messages}
-        if state["research_turns"] >= MAX_RESEARCH_TURNS and (gaps := self.toolbox.missing()):
-            update |= self._research_failed(gaps)
-        return update
+        return results
 
     def _plan(self, state: AgentState) -> dict:
         attempt = state["plan_attempts"] + 1
-        if attempt == 1 and (added := self.toolbox.add_missing_weather()):
-            self._step(f"Added weather the agent skipped: {'; '.join(added)}")
         if attempt == 1 and self.toolbox.prices:
             self._step("Finding real sights and restaurants")
             self.toolbox.add_places()
@@ -388,13 +463,13 @@ class PlanningSession:
                 max_tokens=min(1500 + 250 * self.request.duration_days, 6000),
             )
         except LLMOutputError as error:
-            self.usage += error.usage
+            self._add_usage(error.usage)
             return self._finish(state, ["The plan could not be written."])
         except LLMUnavailableError as error:
             if not state["plan"] and not state["previous"]:
                 raise
             return self._finish(state, [str(error)])  # don't lose a plan we already have
-        self.usage += usage
+        self._add_usage(usage)
         return {"draft": draft, "plan_attempts": attempt}
 
     def _check(self, state: AgentState) -> dict:
@@ -534,18 +609,29 @@ class PlanningSession:
 
     # Routing
 
-    def _after_research(self, state: AgentState) -> str:
+    def _after_travel(self, state: AgentState) -> str | list[Send]:
         if state["status"]:
             return END
         last = state["messages"][-1]
         if last.get("tool_calls"):
             return "tools"
-        return "research" if last["role"] == "user" else "plan"
+        return "travel" if last["role"] == "user" else self._to_hotel_agents()
 
-    def _after_tools(self, state: AgentState) -> str:
+    def _after_tools(self, state: AgentState) -> str | list[Send]:
         if state["status"]:
             return END
-        return "plan" if state["research_turns"] >= MAX_RESEARCH_TURNS else "research"
+        return self._to_hotel_agents() if state["travel_turns"] >= MAX_TRAVEL_TURNS else "travel"
+
+    def _to_hotel_agents(self) -> str | list[Send]:
+        """Start one hotel agent per destination, all at the same time."""
+        destinations = [d for d in self.request.destinations if self.toolbox.missing_hotels(d)]
+        if not destinations:
+            return "gather"  # a day trip, which needs no hotel
+        if len(destinations) == 1:
+            self._step(f"Hotel agent: searching {destinations[0]}")
+        else:
+            self._step(f"Hotel agents: searching {_listed(destinations)} at the same time")
+        return [Send("stay", {"destination": d}) for d in destinations]
 
     # Helpers
 
@@ -589,7 +675,8 @@ class PlanningSession:
         return prompt
 
     def _add_usage(self, usage: LLMUsage) -> None:
-        self.usage += usage
+        with self._lock:
+            self.usage += usage
 
     def _with_right_dates(self, draft: PlanDraft, plan: TripPlan) -> tuple[PlanDraft, TripPlan]:
         """Search again if a hotel was priced for other nights, as the LLM mixes these up."""
@@ -708,8 +795,20 @@ class PlanningSession:
         return {"status": PlanStatus.FAILED, "problems": [*self.toolbox.failures, *missing]}
 
     def _step(self, text: str) -> None:
-        self.steps.append(text)
-        self.on_step(text)
+        with self._lock:
+            self.steps.append(text)
+            self.on_step(text)
+
+
+def _reminder(gaps: list[str]) -> dict:
+    return {
+        "role": "user",
+        "content": f"You are not done. Still missing: {'; '.join(gaps)}. Call the tools for these.",
+    }
+
+
+def _listed(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
 def _unless_finished(next_node: str) -> Callable[[AgentState], str]:
