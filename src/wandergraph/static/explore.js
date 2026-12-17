@@ -97,7 +97,13 @@ function searchBox(now = { kind: "hotels", city: "", query: {} }) {
     if (!chosen) {
       clearTimeout(waiting);
       const typed = where.value.split(",")[0].trim();
-      suggested = await call(`/api/cities?q=${encodeURIComponent(typed)}`).catch(() => []);
+      try {
+        suggested = await call(`/api/cities?q=${encodeURIComponent(typed)}`);
+      } catch (error) {
+        // Say what went wrong, such as the server being down, not that the place is unknown.
+        message.replaceChildren(problem(error.message));
+        return;
+      }
       if (!suggested.length) {
         message.replaceChildren(problem("I don't know that place. Try a city name, such as Jaipur."));
         return;
